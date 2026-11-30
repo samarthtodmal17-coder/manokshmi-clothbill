@@ -12537,9 +12537,10 @@ async function splitExistingBill(billId){
 }
 function printCssFor(format){
   const isThermal = format!=='a4';
-  const pageCSS = format==='thermal58' ? '@page{ size:58mm auto; margin:2mm; }' : (format==='thermal80' ? '@page{ size:80mm auto; margin:3mm; }' : '@page{ size:A4; margin:14mm; }');
-  const bodyCSS = format==='thermal58' ? 'width:54mm;font-size:11px;' : (format==='thermal80' ? 'width:74mm;font-size:12px;' : 'max-width:680px;font-size:13px;');
-  return `${pageCSS} body{ font-family:Arial,Helvetica,sans-serif; margin:0 auto; padding:${isThermal?'4px':'0'}; color:#000; ${bodyCSS} }
+  // Kept tight on purpose so the bill uses as little paper as possible: small page margins, small padding, close line spacing.
+  const pageCSS = format==='thermal58' ? '@page{ size:58mm auto; margin:1mm 2mm; }' : (format==='thermal80' ? '@page{ size:80mm auto; margin:1.5mm 3mm; }' : '@page{ size:A4; margin:9mm 10mm; }');
+  const bodyCSS = format==='thermal58' ? 'width:54mm;font-size:10.5px;line-height:1.2;' : (format==='thermal80' ? 'width:74mm;font-size:11.5px;line-height:1.2;' : 'max-width:700px;font-size:12.5px;line-height:1.3;');
+  return `${pageCSS} body{ font-family:Arial,Helvetica,sans-serif; margin:0 auto; padding:${isThermal?'1px':'0'}; color:#000; ${bodyCSS} }
     table{width:100%;border-collapse:collapse;} th,td{font-size:inherit;text-align:left;} .num{text-align:right;font-variant-numeric:tabular-nums;} .muted{color:${isThermal?'#000':'#555'};}`;
 }
 function printHTMLDocument(title, content, format){
@@ -12689,7 +12690,7 @@ function buildInvoiceContentHTML(bill, customerName, format, docTitle){
   const anyHSN = (bill.items||[]).some(it=>(it.hsn||'').trim());
   const cols = isThermal ? (narrow ? 3 : 4) : (anyHSN ? 5 : 4);
 
-  const pad   = isThermal ? '4px 5px' : '7px 8px';
+  const pad   = isThermal ? '2px 4px' : '4px 8px';
   const cell  = `border:1px solid #000;padding:${pad};`;
   const fsSm  = isThermal ? '.84em' : '.85em';
 
@@ -12756,10 +12757,10 @@ function buildInvoiceContentHTML(bill, customerName, format, docTitle){
       <th class="num" style="${headCell}">${narrow?t('th_amt'):t('th_amount')}</th>
     </tr></thead>`;
 
-  const logoSize = isThermal ? 52 : 78;
+  const logoSize = isThermal ? 40 : 60;
   const billLogo = firmValue(bill.firmId, 'logo');
   const logoHTML = billLogo
-    ? `<div style="margin-bottom:4px;"><img src="${billLogo}" style="width:${logoSize}px;height:${logoSize}px;object-fit:contain;display:inline-block;"></div>` : '';
+    ? `<div style="margin-bottom:2px;"><img src="${billLogo}" style="width:${logoSize}px;height:${logoSize}px;object-fit:contain;display:inline-block;"></div>` : '';
 
   // Intra-state sales split each rate's tax evenly into CGST + SGST, matching the GSTR-1 screen.
   // Tax that was added on top is part of the total; tax that is INCLUDED in the prices is
@@ -12826,16 +12827,21 @@ function buildInvoiceContentHTML(bill, customerName, format, docTitle){
     const upiSplit = qrMode === 'always' && upiPart > 0 && upiPart + 0.009 < Number(bill.grandTotal||0);
     const payAmount = upiPart > 0 && qrMode === 'always' ? upiPart : (stillDue > 0 ? stillDue : Math.round(Number(payable||0)*100)/100);
     if(payAmount > 0 && (qrMode === 'always' || stillDue > 0)){
-      const qrSvg = renderUPIQRSVG(billUpi, billShopName(bill), payAmount, bill.invoiceNo, isThermal?3:4);
+      const qrSvg = renderUPIQRSVG(billUpi, billShopName(bill), payAmount, bill.invoiceNo, narrow?2:(isThermal?3:4));
       if(qrSvg){
-        qrHTML = `<div style="text-align:center;border-top:1px solid #000;padding:${isThermal?'6px 4px':'10px 8px'};">
-          <div style="display:inline-block;">${qrSvg}</div>
-          <div style="font-size:${isThermal?'.82em':'.85em'};" class="muted">${upiSplit ? escapeHTML(fillTpl(t('print_scanUpiPart'), [fmtMoney(payAmount)])) : (t('print_scanToPay')+fmtMoney(payAmount)+t('print_viaUpi'))}</div>
+        // The QR sits right beside / under the totals (next to the payment details) instead of in its own band at the bottom.
+        qrHTML = `<div style="text-align:center;flex:none;max-width:${narrow?'31mm':(isThermal?'34mm':'46mm')};">
+          <div style="display:inline-block;line-height:0;">${qrSvg}</div>
+          <div style="font-size:.78em;line-height:1.15;" class="muted">${upiSplit ? escapeHTML(fillTpl(t('print_scanUpiPart'), [fmtMoney(payAmount)])) : (t('print_scanToPay')+fmtMoney(payAmount)+t('print_viaUpi'))}</div>
         </div>`;
       }
     }
   }
 
+  const payBlockHTML = qrHTML
+    ? `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+         <div style="flex:1;min-width:22mm;"><span class="muted" style="font-size:${fsSm};">${t('print_paymentDetails')}</span>${payHTML}</div>${qrHTML}</div>`
+    : `<span class="muted" style="font-size:${fsSm};">${t('print_paymentDetails')}</span>${payHTML}`;
   const foot = String(firmValue(bill.firmId, 'billFooterText')||'').trim() || t('print_thankYouShopping');
   const stack = isThermal;   // panels stack on a roll, sit side by side on A4
 
@@ -12843,11 +12849,11 @@ function buildInvoiceContentHTML(bill, customerName, format, docTitle){
     <div style="font-family:inherit;">
       <div style="border:2px solid #000;">
 
-        <div style="text-align:center;padding:${isThermal?'6px 5px':'10px 8px'};border-bottom:1px solid #000;">
+        <div style="text-align:center;padding:${isThermal?'3px 4px':'6px 8px'};border-bottom:1px solid #000;">
           <div style="font-weight:700;letter-spacing:.16em;font-size:${isThermal?'.8em':'.82em'};">${escapeHTML(docTitle || bill.__heading || t('print_taxInvoice'))}</div>
           ${bill.cancelled?`<div style="border:2px solid #000;display:inline-block;padding:2px 10px;margin-top:4px;font-weight:700;letter-spacing:.12em;font-size:${isThermal?'.85em':'.95em'};">${escapeHTML(t('print_cancelledStamp'))}</div>`:''}
           ${logoHTML}
-          <div style="font-size:${isThermal?'14px':'18px'};font-weight:700;margin-top:2px;">${escapeHTML(hName)}</div>
+          <div style="font-size:${isThermal?'13px':'17px'};font-weight:700;margin-top:1px;">${escapeHTML(hName)}</div>
           ${hAddress?`<div class="muted" style="font-size:${fsSm};">${escapeHTML(hAddress)}</div>`:''}
           <div class="muted" style="font-size:${fsSm};">${hPhone?(t('print_phLabel')+escapeHTML(hPhone)):''}${hPhone&&hGstin?' · ':''}${hGstin?('GSTIN '+escapeHTML(hGstin)):''}</div>
           ${stateName?`<div class="muted" style="font-size:${fsSm};">${t('print_placeOfSupply')}${escapeHTML(stateName)}</div>`:''}
@@ -12878,25 +12884,18 @@ function buildInvoiceContentHTML(bill, customerName, format, docTitle){
         </div>` : (stack ? `
         <div style="border-top:1px solid #000;font-size:.92em;">
           <div style="padding:${pad};border-bottom:1px solid #000;">${totals}</div>
-          <div style="padding:${pad};">
-            <span class="muted" style="font-size:${fsSm};">${t('print_paymentDetails')}</span>
-            ${payHTML}
-          </div>
+          <div style="padding:${pad};">${payBlockHTML}</div>
         </div>` : `
         <div style="display:flex;border-top:1px solid #000;font-size:.93em;">
-          <div style="flex:1;min-width:0;padding:${pad};border-right:1px solid #000;">
-            <span class="muted" style="font-size:${fsSm};">${t('print_paymentDetails')}</span>
-            ${payHTML}
-          </div>
+          <div style="flex:1;min-width:0;padding:${pad};border-right:1px solid #000;">${payBlockHTML}</div>
           <div style="flex:1;min-width:0;padding:${pad};">${totals}</div>
         </div>`)}
 
         ${bill.deliveryEnabled?`<div style="border-top:1px solid #000;padding:${pad};font-size:${fsSm};" class="muted">${t('print_homeDeliveryToPrefix')}${escapeHTML(bill.deliveryAddress||'')}</div>`:''}
-        ${qrHTML}
-        ${(!isThermal && !docTitle)?`<div style="border-top:1px solid #000;padding:22px 8px 7px;text-align:right;font-size:.85em;" class="muted">${t('print_authorisedSignatory')}</div>`:''}
+        ${(!isThermal && !docTitle)?`<div style="border-top:1px solid #000;padding:14px 8px 4px;text-align:right;font-size:.85em;" class="muted">${t('print_authorisedSignatory')}</div>`:''}
       </div>
 
-      <div style="text-align:center;margin-top:${isThermal?'6px':'10px'};font-size:${isThermal?'.82em':'.85em'};white-space:pre-wrap;" class="muted">${escapeHTML(foot)}</div>
+      <div style="text-align:center;margin-top:${isThermal?'2px':'6px'};font-size:${isThermal?'.82em':'.85em'};white-space:pre-wrap;" class="muted">${escapeHTML(foot)}</div>
     </div>
   `;
 }
