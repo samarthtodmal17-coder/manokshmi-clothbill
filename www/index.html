@@ -10836,9 +10836,12 @@ async function renderBilling(){
   document.getElementById('billingNoBillReturnBtn').addEventListener('click', openNoBillReturnModal);
   document.getElementById('newBookingBtn').addEventListener('click', openBookingModal);
 
+  // The list refreshes a moment after the biller stops typing, not on every key, so fast typing never queues up work.
+  let _bsTimer = null;
   document.getElementById('billSearch').addEventListener('input', (e)=>{
     BILL_SEARCH = e.target.value;
-    renderBillProductResults();
+    clearTimeout(_bsTimer);
+    _bsTimer = setTimeout(renderBillProductResults, 90);
   });
   // Barcode scanners act like a fast keyboard typing the SKU and pressing Enter. Typed
   // searches work the same way for a keyboard-only cashier: Arrow Up/Down highlights a
@@ -21431,7 +21434,14 @@ document.addEventListener('keydown', function(e){
     const f = window[n]; if(typeof f!=='function') return;
     window[n] = function(){ const a = arguments, self = this; let r; sensGate(()=>{ r = f.apply(self,a); }); return r; };
   });
-  new MutationObserver(schedule).observe(document.body, {childList:true, subtree:true});
+  // Only screens that can show hidden money numbers need the check; the billing screen never does, so typing and adding items there
+  // no longer wakes this up on every change.
+  new MutationObserver((muts)=>{
+    for(const m of muts){
+      const tg = m.target && (m.target.nodeType===1 ? m.target : m.target.parentElement);
+      if(!tg || !tg.closest || !tg.closest('#view-billing')){ schedule(); return; }
+    }
+  }).observe(document.body, {childList:true, subtree:true});
   setInterval(()=>{
     if(unlockedUntil && (Date.now()>=unlockedUntil || (typeof CURRENT_USER!=='undefined' && !CURRENT_USER))){ unlockedUntil = 0; apply(); }
     else if(!unlockedUntil && isLocked()) schedule();

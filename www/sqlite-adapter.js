@@ -80,6 +80,26 @@
     var chain = Promise.resolve();
     var closed = false;
 
+    // Speed: reading a whole table through the SQL plugin is slow on a shop that has thousands of bills
+    // (every row travels from the database process to the screen as text, one reader at a time). Every
+    // screen and every keystroke in the billing search used to do that again. So the raw rows of a table
+    // are remembered after the first read and kept up to date by every write made through this adapter
+    // (it is the only writer). Each getAll() still returns freshly parsed, independent objects, so callers
+    // can change what they get without touching the remembered copy.
+    var cache = {};
+    function cacheRow(store, key, val){
+      var rows = cache[store];
+      if(!rows) return;
+      var s = SCHEMA[store];
+      if(key === undefined || key === null){ delete cache[store]; return; }
+      key = s.text ? String(key) : Number(key);                // the database stores the key in this type whatever the caller passed
+      var row = {}; row[s.key] = key; row.data = JSON.stringify(val);
+      for(var j = rows.length - 1; j >= 0; j--){ if(rows[j][s.key] === key){ rows[j] = row; return; } }
+      var at = rows.length;
+      while(at > 0 && rows[at-1][s.key] > key) at--;            // keep the table's key order
+      rows.splice(at, 0, row);
+    }
+
     function enqueue(fn){
       if(closed) return Promise.reject(new Error('Database is closed'));
       var p = chain.then(fn);
@@ -124,7 +144,9 @@
               .map(function(c){ return c + '=excluded.' + c; }).join(',');
       }
       var res = await exec(sql, vals);
-      return hasKey ? val[s.key] : res.lastInsertId;
+      var newKey = hasKey ? val[s.key] : res.lastInsertId;
+      cacheRow(store, newKey, val);
+      return newKey;
     }
 
     return {
@@ -132,8 +154,8 @@
       getAll: function(store){
         return enqueue(async function(){
           var s = need(store);
-          var rows = await sel('SELECT ' + q(s.key) + ', data FROM ' + q(store) + ' ORDER BY ' + q(s.key));
-          return rows.map(function(r){ return toObj(s, r); });
+          if(!cache[store]) cache[store] = await sel('SELECT ' + q(s.key) + ', data FROM ' + q(store) + ' ORDER BY ' + q(s.key));
+          return cache[store].map(function(r){ return toObj(s, r); });
         });
       },
       get: function(store, key){
@@ -149,18 +171,21 @@
         return enqueue(async function(){
           var s = need(store);
           await exec('DELETE FROM ' + q(store) + ' WHERE ' + q(s.key) + ' = $1', [key]);
+          if(cache[store]) cache[store] = cache[store].filter(function(r){ return r[s.key] !== key; });
         });
       },
       clear: function(store){
-        return enqueue(async function(){ need(store); await exec('DELETE FROM ' + q(store)); });
+        return enqueue(async function(){ need(store); delete cache[store]; await exec('DELETE FROM ' + q(store)); delete cache[store]; });
       },
       // Backup restore: wipe the table and load every record. Rows keep their
       // original ids so cross-references (bill -> customer, etc.) stay valid.
       replaceAll: function(store, records){
         return enqueue(async function(){
           var s = need(store);
+          delete cache[store];
           await exec('DELETE FROM ' + q(store));
           for(var i = 0; i < records.length; i++) await write(store, records[i], true);
+          delete cache[store];
         });
       },
       flushAndClose: function(){
