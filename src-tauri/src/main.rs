@@ -154,6 +154,8 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_persisted_scope::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![get_device_fingerprint, open_external, whatsapp_installed, list_printers, print_raw, cancel_print_jobs])

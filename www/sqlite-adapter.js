@@ -174,6 +174,25 @@
           if(cache[store]) cache[store] = cache[store].filter(function(r){ return r[s.key] !== key; });
         });
       },
+      // Many deletes at once (closing a financial year removes tens of thousands of old rows): chunks of
+      // keys per statement and ONE pass over the remembered rows, instead of one statement and one
+      // full scan of the cache for every single row.
+      deleteMany: function(store, keys){
+        return enqueue(async function(){
+          var s = need(store);
+          if(!keys || !keys.length) return 0;
+          for(var i = 0; i < keys.length; i += 400){
+            var part = keys.slice(i, i + 400);
+            var ph = part.map(function(_, j){ return '$' + (j + 1); }).join(',');
+            await exec('DELETE FROM ' + q(store) + ' WHERE ' + q(s.key) + ' IN (' + ph + ')', part);
+          }
+          if(cache[store]){
+            var gone = {}; keys.forEach(function(k){ gone[s.text ? String(k) : Number(k)] = 1; });
+            cache[store] = cache[store].filter(function(r){ return !gone[r[s.key]]; });
+          }
+          return keys.length;
+        });
+      },
       clear: function(store){
         return enqueue(async function(){ need(store); delete cache[store]; await exec('DELETE FROM ' + q(store)); delete cache[store]; });
       },

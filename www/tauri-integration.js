@@ -10,7 +10,7 @@
   var IS_TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
   window.IS_TAURI = IS_TAURI;
 
-  var APP_VERSION = '0.1.91';
+  var APP_VERSION = '0.1.93';
   var PRODUCT_ID = 'cloth-pos';
   var LICENSE_API_BASE = 'https://licensing-platform.pages.dev';
   var LICENSE_STORAGE_KEY = 'clothBillLicense_v1';
@@ -247,6 +247,17 @@
     backupChain = p.catch(function(){});
     return p;
   }
+  // Keep the newest BACKUP_KEEP daily files, plus the last backup of each of the most recent
+  // BACKUP_MONTHS months, so a problem noticed weeks later can still be rolled back.
+  var BACKUP_MONTHS = 12;
+  function backupsToDrop(sortedNames){
+    var keep = {};
+    sortedNames.slice(-BACKUP_KEEP).forEach(function(n){ keep[n] = 1; });
+    var lastOfMonth = {};
+    sortedNames.forEach(function(n){ lastOfMonth[n.slice(7, 14)] = n; });
+    Object.keys(lastOfMonth).sort().slice(-BACKUP_MONTHS).forEach(function(m){ keep[lastOfMonth[m]] = 1; });
+    return sortedNames.filter(function(n){ return !keep[n]; });
+  }
   function backupName(){ return 'backup-' + new Date().toISOString().slice(0, 10) + '.json'; }
 
   async function buildBackup(){
@@ -257,27 +268,95 @@
     return {backupVersion: BACKUP_FORMAT_VERSION, exportedAt: new Date().toISOString(), appName: (SETTINGS && SETTINGS.name) || 'Manokshmi ClothBill', data: data};
   }
 
+  /* ---------- second copy of backups (pen drive / cloud folder chosen in Settings) ---------- */
+  async function mirrorWrite(name, text){
+    var dir = SETTINGS && SETTINGS.mirrorDir;
+    if(!dir) return false;
+    try{
+      var fs = window.__TAURI__.fs, path = window.__TAURI__.path;
+      var md = await path.join(dir, BACKUP_FOLDER);
+      await fs.mkdir(md, {recursive:true});
+      var f = await path.join(md, name), tmp = f + '.tmp';
+      try{ await fs.writeTextFile(tmp, text); await fs.rename(tmp, f); }
+      catch(e){ await fs.writeTextFile(f, text); try{ await fs.remove(tmp); }catch(e2){} }
+      if(/^backup-\d{4}-\d{2}-\d{2}\.json$/.test(name)){
+        var names = (await fs.readDir(md)).map(function(e){ return e.name; }).filter(function(n){ return n && /^backup-\d{4}-\d{2}-\d{2}\.json$/.test(n); }).sort();
+        var drop = backupsToDrop(names);
+        for(var i = 0; i < drop.length; i++){ try{ await fs.remove(await path.join(md, drop[i])); }catch(e3){} }
+      }
+      await saveSettings({mirrorLastOk:new Date().toISOString(), mirrorLastErr:''});
+      return true;
+    }catch(e){
+      plog('second-copy write FAILED: ' + (e && e.message || JSON.stringify(e)));
+      try{ await saveSettings({mirrorLastErr:String((e && e.message) || e).slice(0, 160), mirrorLastErrAt:new Date().toISOString()}); }catch(e4){}
+      return false;
+    }
+  }
+  // Copies what the second folder is missing: every year archive, plus the newest daily backup.
+  async function mirrorNow(){
+    if(!(SETTINGS && SETTINGS.mirrorDir)) return 0;
+    var fs = window.__TAURI__.fs, path = window.__TAURI__.path, n = 0;
+    try{
+      var fp = await folderPath();
+      var local = (await fs.readDir(fp)).map(function(e){ return e.name; }).filter(Boolean).sort();
+      var daily = local.filter(function(x){ return /^backup-\d{4}-\d{2}-\d{2}\.json$/.test(x); }).slice(-1);
+      var arch = local.filter(function(x){ return /^Archive-.*\.json$/.test(x); });
+      var md = await path.join(SETTINGS.mirrorDir, BACKUP_FOLDER);
+      for(var i = 0; i < arch.length; i++){
+        var target = await path.join(md, arch[i]);
+        var have = false; try{ have = await fs.exists(target); }catch(e){}
+        if(have) continue;
+        if(await mirrorWrite(arch[i], await fs.readTextFile(await path.join(fp, arch[i])))) n++; else return n;
+      }
+      for(var j = 0; j < daily.length; j++){
+        if(await mirrorWrite(daily[j], await fs.readTextFile(await path.join(fp, daily[j])))) n++; else return n;
+      }
+      if(!arch.length && !daily.length) await saveSettings({mirrorLastOk:new Date().toISOString(), mirrorLastErr:''});
+    }catch(e){
+      plog('second-copy sync FAILED: ' + (e && e.message || JSON.stringify(e)));
+      try{ await saveSettings({mirrorLastErr:String((e && e.message) || e).slice(0, 160), mirrorLastErrAt:new Date().toISOString()}); }catch(e5){}
+    }
+    return n;
+  }
+  window.clothMirrorWrite = mirrorWrite;
+  window.clothMirrorNow = mirrorNow;
+
   async function writeBackup(onlyIfMissing){
     var fs = window.__TAURI__.fs, path = window.__TAURI__.path;
     var fp = await folderPath();
     await fs.mkdir(fp, {recursive:true});
     var file = await path.join(fp, backupName());
     if(onlyIfMissing && await fs.exists(file)) return;
-    await fs.writeTextFile(file, JSON.stringify(await buildBackup()));
+    var text = JSON.stringify(await buildBackup());
+    // Write to a temp file first, then swap it in: if the PC is switched off or the app is closed
+    // half-way through, yesterday's good backup is still there instead of a cut-off file.
+    var tmp = file + '.tmp';
+    try{
+      await fs.writeTextFile(tmp, text);
+      await fs.rename(tmp, file);
+    }catch(e){
+      plog('safe backup write failed (' + (e && e.message || JSON.stringify(e)) + '), writing directly');
+      await fs.writeTextFile(file, text);
+      try{ await fs.remove(tmp); }catch(e2){ /* nothing to clean */ }
+    }
     var entries = await fs.readDir(fp);
     var names = entries.map(function(e){ return e.name; }).filter(function(n){ return n && /^backup-\d{4}-\d{2}-\d{2}\.json$/.test(n); }).sort();
-    var drop = names.slice(0, Math.max(0, names.length - BACKUP_KEEP));
+    var drop = backupsToDrop(names);
     for(var i = 0; i < drop.length; i++){
       try{ await fs.remove(await path.join(fp, drop[i])); }catch(e){ /* already gone */ }
     }
+    await mirrorWrite(backupName(), text);        // second copy; never stops the local backup
   }
+
+  // Used by "Close financial year": a full backup right before old records are archived.
+  window.clothBackupNow = function(){ return enqueueBackup(function(){ return writeBackup(false); }); };
 
   // Called once the app is running (after login). Never blocks billing.
   window.clothStartDesktopServices = function(){
     if(window.__clothServicesStarted) return;
     window.__clothServicesStarted = true;
     window.__clothAppStarted = true;
-    enqueueBackup(function(){ return writeBackup(true); }).catch(function(e){
+    enqueueBackup(function(){ return writeBackup(true).then(function(){ return mirrorNow(); }); }).catch(function(e){
       plog('startup backup FAILED: ' + (e && e.message || JSON.stringify(e)));
       msg("Today's automatic backup didn't complete. Your data is fine, but please export a manual backup from Settings.", 'error');
     });

@@ -699,11 +699,72 @@ async function openDB(){
 }
 function dbGetAll(s){ return USE_SQLITE ? DBA.getAll(s) : idbGetAll(s); }
 function dbGet(s,k){ return USE_SQLITE ? DBA.get(s,k) : idbGet(s,k); }
-function dbPut(s,v){ return USE_SQLITE ? DBA.put(s,v) : idbPut(s,v); }
-function dbAdd(s,v){ return USE_SQLITE ? DBA.add(s,v) : idbAdd(s,v); }
-function dbDelete(s,k){ return USE_SQLITE ? DBA.delete(s,k) : idbDelete(s,k); }
-function dbClear(s){ return USE_SQLITE ? DBA.clear(s) : idbClear(s); }
+// Read-only snapshot cache for the heavy report screens. After years of use a shop has tens of
+// thousands of bills and every screen re-read and re-parsed all of them. Report screens ask for
+// dbGetAllRO(store): the same parsed list is reused until ANY write touches that store.
+// Callers must treat the returned records as read-only (never edit them, never dbPut them).
+// id -> record lookup for a list, for use inside a synchronous per-row loop. Replaces
+// list.find(x=>x.id===id) which is O(rows x list) and crawls on big shops. The map lives only until
+// the current synchronous run ends, so it can never serve a stale record after an edit.
+let _byIdCache = new WeakMap(), _byIdReset = false;
+function _byId(list){
+  let m = _byIdCache.get(list);
+  if(!m){ m = new Map(); for(const r of list) m.set(r.id, r); _byIdCache.set(list, m); }
+  if(!_byIdReset){ _byIdReset = true; Promise.resolve().then(()=>{ _byIdCache = new WeakMap(); _byIdReset = false; }); }
+  return m;
+}
+const _ro = {};
+function _roEntry(s){ return _ro[s] || (_ro[s] = {gen:0, rows:null, p:null}); }
+// Drop the snapshot (used for clear / bulk replace, where patching is not worth it).
+function roBump(s){ const e = _roEntry(s); e.gen++; e.rows = null; e.p = null; }
+// After a successful single-record write, patch the snapshot instead of throwing it away, so the
+// next report opens at once instead of re-reading every bill. (Copies the record: later edits by the
+// caller never leak into the snapshot.)
+function roPatch(s, op, key, rec){
+  const e = _roEntry(s); e.gen++; e.p = null;
+  if(!e.rows) return;
+  const kp = ALL_STORE_KEYPATHS[s] || 'id';
+  try{
+    if(op==='delete'){ const i = e.rows.findIndex(r=>r[kp]===key); if(i>=0) e.rows.splice(i,1); return; }
+    const c = JSON.parse(JSON.stringify(rec)); if(c[kp]===undefined || c[kp]===null) c[kp] = key;
+    const i = e.rows.findIndex(r=>r[kp]===c[kp]);
+    if(i>=0) e.rows[i] = c; else e.rows.push(c);
+  }catch(err){ e.rows = null; }
+}
+function dbGetAllRO(s){
+  const e = _roEntry(s);
+  if(e.rows) return Promise.resolve(e.rows);
+  if(e.p) return e.p;
+  const g = e.gen;
+  const p = dbGetAll(s).then(rows=>{ if(e.gen===g){ e.rows = rows; e.p = null; } return rows; }, err=>{ if(e.gen===g) e.p = null; throw err; });
+  e.p = p; return p;
+}
+function dbPut(s,v){ _roEntry(s).gen++; return (USE_SQLITE ? DBA.put(s,v) : idbPut(s,v)).then(r=>{ roPatch(s,'put',r,v); return r; }); }
+function dbAdd(s,v){ _roEntry(s).gen++; return (USE_SQLITE ? DBA.add(s,v) : idbAdd(s,v)).then(r=>{ roPatch(s,'add',r,v); return r; }); }
+function dbDelete(s,k){ _roEntry(s).gen++; return (USE_SQLITE ? DBA.delete(s,k) : idbDelete(s,k)).then(r=>{ roPatch(s,'delete',k); return r; }); }
+function idbDeleteMany(name, keys){
+  return new Promise((res, rej)=>{
+    const st = storeOf(name,'readwrite'), tx = st.transaction;
+    keys.forEach(k=>st.delete(k));
+    tx.oncomplete = ()=>res(); tx.onerror = ()=>rej(tx.error); tx.onabort = ()=>rej(tx.error || new Error('aborted'));
+  });
+}
+// Removes many records in one go (desktop: one SQL statement per 400 rows) — used when a year is archived.
+async function dbDeleteMany(s, keys){
+  if(!keys.length) return;
+  roBump(s);
+  try{
+    if(USE_SQLITE && DBA.deleteMany) await DBA.deleteMany(s, keys);
+    else if(USE_SQLITE){ for(const k of keys) await DBA.delete(s,k); }
+    else await idbDeleteMany(s, keys);
+  } finally { roBump(s); }
+}
+function dbClear(s){ roBump(s); return (USE_SQLITE ? DBA.clear(s) : idbClear(s)).then(r=>{ roBump(s); return r; }); }
 async function dbReplaceAll(s, records){
+  roBump(s);
+  try{ return await _dbReplaceAllInner(s, records); } finally { roBump(s); }
+}
+async function _dbReplaceAllInner(s, records){
   if(USE_SQLITE) return DBA.replaceAll(s, records);
   await idbClear(s);
   for(const r of records) await idbPut(s, r);
@@ -898,6 +959,9 @@ function scopeBillsToActiveFirm(bills){ return scopeToActiveFirm(bills); }
 // staff performance, reorder maths. Every aggregation reads bills through here.
 function liveBills(bills){ return (bills||[]).filter(b=>!b.cancelled); }
 async function scopedLiveBills(){ return liveBills(await scopedGetAll('bills')); }
+// Read-only variants (see dbGetAllRO) for report screens that never edit the records they read.
+async function scopedGetAllRO(storeName){ return scopeToActiveFirm(await dbGetAllRO(storeName)); }
+async function scopedLiveBillsRO(){ return liveBills(await scopedGetAllRO('bills')); }
 // The one gate for creating a NEW record in any per-firm store: refuses (with a toast)
 // when the working firm is ambiguous — i.e. "All Firms (Combined)" is selected — since a
 // brand-new product/customer/vendor/etc. has to be filed under one specific firm. Editing
@@ -1294,7 +1358,90 @@ const I18N = {
     bill_fullPrefix:'Full ',
     dv_Cash:'Cash', dv_UPI:'UPI', dv_Card:'Card', dv_BankTransfer:'Bank Transfer', dv_Cheque:'Cheque', dv_Wallet:'Wallet', dv_Fabric:'Fabric', dv_Accessories:'Accessories', dv_Packaging:'Packaging', dv_Trims:'Trims', dv_Other:'Other', dv_DefectiveDamaged:'Defective / Damaged', dv_WrongSizeorFit:'Wrong Size or Fit', dv_WrongColor:'Wrong Color', dv_WrongItemDelivered:'Wrong Item Delivered', dv_ChangedMind:'Changed Mind', dv_Advance:'Advance', chrome_switchUser:'Switch', chrome_darkMode:'Dark mode', chrome_lightMode:'Light mode', chrome_roleOwnerSuffix:' — Owner', chrome_roleStaffSuffix:' — Staff',
     auth_setupOwnerPinTitle:'Set Up Owner PIN', auth_setupOwnerPinSub:'This protects Settings, Sales/Trends reports and stock edits. You can add limited staff PINs later from Settings.', auth_choosePinLabel:'Choose a PIN (4–6 digits)', auth_confirmPinLabel:'Confirm PIN', auth_createOwnerPinBtn:'Create Owner PIN', auth_pinMustBe46:'PIN must be 4-6 digits', auth_pinsDoNotMatch:'PINs do not match', auth_saveRecoveryTitle:'Save Your Recovery Code', auth_newRecoveryTitle:'New Recovery Code', auth_recoverySub:'If you ever forget your owner PIN, this code is the only way back in. Write it down or take a screenshot — it will not be shown again.', auth_copyCodeBtn:'Copy Code', auth_savedItContinueBtn:'I\'ve Saved It — Continue', auth_resetOwnerPinTitle:'Reset Owner PIN', auth_resetSub:'Enter the recovery code you saved when the owner PIN was first created.', auth_recoveryCodeLabel:'Recovery Code', auth_resetPinBtn:'Reset PIN', auth_backToLoginBtn:'Back to Login', auth_recoveryIncorrect:'That recovery code is incorrect', auth_newPinMustBe46:'New PIN must be 4-6 digits', auth_signInToContinue:'Sign in to continue', auth_staffTab:'Staff', auth_loginBtn:'Login', auth_forgotPinBtn:'Forgot PIN?', auth_noStaffProfiles:'No staff profiles yet. Ask the owner to add one from Settings.', auth_staffMemberLabel:'Staff Member', auth_pinLabel:'PIN', auth_incorrectPin:'Incorrect PIN', auth_defaultShopName:'Cloth Shop Billing and Management', auth_lostRecoveryHelp:'Lost the recovery code too? Your shop data is safe either way — ask someone technical to open the browser console (press F12), type ', auth_lostRecoveryHelp2:' and press Enter, then reload this page. That clears only the PIN lock, never your products, bills or customers.',
-    acct_accountantExportsDesc:'Best-effort exports to hand to your CA or accountant — a GSTR-1 JSON (B2C summary, in the general shape GST offline tools expect) and a Tally-compatible sales voucher XML. These are a starting point, not guaranteed direct-upload or direct-import ready: have your CA review ledger names, place of supply, and totals before filing or importing.', acct_accountantExportsHeading:'Accountant-Ready Exports', acct_accountantExportsTab:'Accountant Exports', acct_addExpenseBtn:'+ Add Expense', acct_addExpenseModalBtn:'Add Expense', acct_allCategoriesOption:'All Categories', acct_allMovements:'All Movements', acct_allTimeBtn:'All Time', acct_cancelBtn:'Cancel', acct_cashSalesFallback:'Cash Sales', acct_categoryLabel:'Category', acct_cgstCreditLabel:'CGST Credit', acct_cogsHeading:'Cost of Goods Sold', acct_csvDate:'Date', acct_csvInvoice:'Invoice', acct_csvMode:'Mode', acct_csvRowPurchases:'Purchases', acct_csvRowSales:'Sales', acct_csvType:'Type', acct_customerFallback:'Customer', acct_dayBookDesc:'Every money movement in and out — sales collected, vendor payments, customer credit collections, and expenses. Pick a single day or a range.', acct_dayBookHeading:'Day Book / Cash Book', acct_dayBookTab:'Day Book', acct_deleteBtn:'Delete', acct_deletingExpenseEntry:'Deleting an expense entry', acct_editBtn:'Edit', acct_entriesLabel:'Entries', acct_excessItcCarriedForward:'Excess ITC (carried forward)', acct_expAmountLabel:'Amount (₹) *', acct_expCategoryLabel:'Category *', acct_expDateLabel:'Date *', acct_expNotePlaceholder:'e.g. Shop electricity bill for September', acct_expReferenceLabel:'Reference (optional)', acct_expReferencePlaceholder:'e.g. receipt no., cheque no.', acct_expensesTab:'Expenses', acct_generatedCostApproxFootnote:'. Cost of goods approximated at current cost prices.', acct_generatedPrefix:'Generated ', acct_grossMarginPrefix:'Gross Margin: ', acct_grossProfit:'Gross Profit', acct_grossProfitParenPrefix:'Gross Profit (', acct_grossSalesExclGst:'Gross Sales (excl. GST)', acct_gstr1CsvBtn:'GSTR-1 CSV', acct_gstr1Desc:'Sales invoices broken down by GST rate — the data you hand to your CA or use to file GSTR-1. Assumes intra-state sales (CGST + SGST); adjust manually for interstate customers. Sales returns are not netted out here.', acct_gstr1Heading:'GSTR-1 — Outward Supplies', acct_gstr1JsonBtn:'GSTR-1 JSON (B2C)', acct_gstr3bDesc:'A monthly-style summary of output tax on sales, input tax credit from purchases, and the net GST payable. Sales/purchase returns are not netted out — verify with your CA before filing.', acct_gstr3bFootnote:'. Returns are not netted out — verify with your CA before filing.', acct_gstr3bHeading:'GSTR-3B Summary', acct_gstr3bPrintHeading:'GSTR-3B Summary — ', acct_inputTaxCreditOnPurchases:'Input Tax Credit (on Purchases)', acct_inputTaxCreditPurchasesTd:'Input Tax Credit (Purchases)', acct_invoiceWiseDetail:'Invoice-wise Detail', acct_invoicesInRange:'Invoices in Range', acct_invoicesLabel:'Invoices', acct_lastMonthBtn:'Last Month', acct_lessCostOfReturnedGoods:'Less: Cost of Returned Goods', acct_lessSalesReturns:'Less: Sales Returns', acct_marginSuffix:'% margin)', acct_miscellaneousCategory:'Miscellaneous', acct_myShopFallback:'My Shop', acct_netCashFlow:'Net Cash Flow', acct_netCogs:'Net COGS', acct_netGstPayable:'Net GST Payable', acct_netLoss:'Net Loss', acct_netMarginPrefix:'Net Margin: ', acct_netProfit:'Net Profit', acct_netRevenue:'Net Revenue', acct_nextDayBtn:'Next Day &rarr;', acct_noExpensesRecorded:'No expenses recorded for this period.', acct_noGstTaggedPurchases:'No GST-tagged purchases in this period.', acct_noInvoicesInPeriodRow:'No invoices in this period', acct_noMoneyMovements:'No money movements for this period.', acct_noSalesCollected:'No sales collected in this period.', acct_noneFallback:'None', acct_noteLabel:'Note', acct_operatingExpenses:'Operating Expenses', acct_outputTaxOnSales:'Output Tax (on Sales)', acct_outputTaxSalesTd:'Output Tax (Sales)', acct_periodLabel:'Period', acct_periodNow:'Now', acct_periodStart:'Start', acct_periodToJoiner:' to ', acct_pnlPrintDocTitleRaw:'Profit & Loss', acct_pnlPrintHeading:'Profit &amp; Loss — ', acct_prevDayBtn:'&larr; Previous Day', acct_printPnlBtn:'Print P&amp;L', acct_printSummaryBtn:'Print Summary', acct_profitLossDesc:'Revenue and cost of goods are calculated excluding GST. Cost of goods uses each item\'s current cost price — if cost prices have changed over time, older sales\' cost is approximated at today\'s cost price.', acct_profitLossTab:'Profit &amp; Loss', acct_purchasesByRateInputTax:'Purchases by Rate (Input Tax)', acct_rateWiseSummary:'Rate-wise Summary', acct_revenueHeading:'Revenue', acct_salesByRate:'Sales by Rate', acct_salesCollectedByMode:'Sales Collected by Mode', acct_sgstCreditLabel:'SGST Credit', acct_stateTipPrefix:'Tip: set your shop\'s ', acct_stateTipSuffix:' in Settings so the GSTR-1 export can fill in "Place of Supply" correctly.', acct_stateWordBold:'State', acct_tallyLedgerOutputCgstAt:'Output CGST @ ', acct_tallyLedgerOutputSgstAt:'Output SGST @ ', acct_tallyLedgerSalesAt:'Sales @ ', acct_tallySalesVouchersBtn:'Tally Sales Vouchers (XML)', acct_taxRateSummaryDesc:'Sales and purchases grouped by GST rate for quick reconciliation. Purchase GST only reflects invoices where a GST % was entered.', acct_taxRateSummaryHeading:'Tax Rate-wise Summary', acct_taxRateSummaryTab:'Tax Rate Summary', acct_taxableValueLabel:'Taxable Value', acct_thisMonthBtn:'This Month', acct_thisQuarterBtn:'This Quarter', acct_totalCgstLabel:'Total CGST', acct_totalExpensesLabel:'Total Expenses', acct_totalInputTaxCredit:'Total Input Tax Credit', acct_totalItc:'Total ITC', acct_totalOperatingExpenses:'Total Operating Expenses', acct_totalOutputTax:'Total Output Tax', acct_totalPaid:'Total Paid', acct_totalReceived:'Total Received', acct_totalSalesValue:'Total Sales Value', acct_totalSgstLabel:'Total SGST', acct_typeSale:'Sale', alter_addJobBtn:'Add Job', alter_chargesLabel:'Charges (₹)', alter_customerNameLabel:'Customer Name *', alter_deleteJobConfirmBody:'Delete this alteration job record? This cannot be undone.', alter_expectedPickupDateLabel:'Expected Pickup Date', alter_filterAll:'All', alter_filterDelivered:'Delivered', alter_filterPendingOnly:'Pending only', alter_filterPendingReady:'Pending &amp; Ready', alter_itemLabel:'Item (e.g. Blue Kurta, Saree Fall)', alter_markDeliveredBtn:'Mark Delivered', alter_markReadyBtn:'Mark Ready', alter_newJobBtn:'+ New Alteration Job', alter_noJobsEmpty:'No alteration jobs here.', alter_notesLabel:'Notes', alter_pendingTag:'Pending', alter_readyForPickup:'Ready for pickup', alter_receivedDateLabel:'Received Date', alter_showFilterLabel:'Show', alter_statusLabel:'Status', alter_workNeededLabel:'Work Needed (e.g. Take in waist, hem length)', bill_addNoteLink:'+ note', bill_automaticDiscount:'Automatic Discount', bill_billsToday:'Bills Today', bill_bookingsHint:'Take an advance against items a customer will collect later; the advance becomes store credit usable at pickup.', bill_cartEmptyHint:'Cart is empty. Click a product on the left to add it.', bill_cashCollectedToday:'Cash Collected Today', bill_couponPlaceholder:'e.g. FESTIVE10', bill_decreaseQty:'Decrease quantity', bill_deliveryAddress:'Delivery Address', bill_deliveryChargePlaceholder:'Delivery charge (₹)', bill_deliveryLabel:'Delivery', bill_discard:'Discard', bill_grandTotal:'Grand Total', bill_gst:'GST', bill_increaseQty:'Increase quantity', bill_invoicePhonePlaceholder:'Invoice number or phone number', bill_itemDiscounts:'Item Discounts', bill_labelHeldBillPrompt:'Label this held bill (optional):', bill_newAdvanceBooking:'+ New Advance Booking', bill_noMatchingProducts:'No matching products. Add products from the Inventory tab.', bill_noteExamplePlaceholder:'e.g. alter length, gift wrap', bill_notePrefix:'Note: ', bill_outOfStockParen:'(out of stock)', bill_packagingLabel:'Packaging', bill_quotationsHint:'Estimates for undecided customers — no stock or invoice is created until resumed and checked out.', bill_resume:'Resume', bill_returnLookupHint:'Look up a past bill by invoice number or customer phone to process a return or exchange.', bill_returnWithoutBillBtn:'Return Without Bill', bill_returnWithoutBillTooltip:'Process a return/exchange without the original invoice (needs owner approval)', bill_roundOff:'Round Off', bill_saleTag:'SALE', bill_salesToday:'Sales Today', bill_scannedPrefix:'Scanned: ', bill_subtotal:'Subtotal', bill_walkIn:'Walk-in', bill_walkInCustomerOption:'Walk-in customer', btn_saveChanges:'Save Changes', cust_addCustomerBtn:'+ Add Customer', cust_anniversaryLabel:'Anniversary (optional)', cust_birthdayLabel:'Birthday (optional)', cust_cardOption:'Card', cust_cashOption:'Cash', cust_creditHistoryTitle:'Credit History', cust_currentBalanceDue:'Current Balance Due', cust_daysAgoSuffix:' days ago', cust_exportLapsedListBtn:'Export Lapsed List (CSV)', cust_lapsedDaysLabel:'Consider "lapsed" after (days)', cust_ledgerBtn:'Ledger', cust_loyaltyPointsHistoryTitle:'Loyalty Points History', cust_loyaltyPointsLabel:'Loyalty Points', cust_newCustomersNote:'(first purchase in last 30 days)', cust_noCustomersPastThreshold:'No customers past this threshold — nice!', cust_noCustomersYet:'No customers yet.', cust_noNewCustomers30d:'No new customers in the last 30 days.', cust_noPurchaseHistoryYet:'No purchase history yet.', cust_oneDayAgo:'1 day ago', cust_pts:'pts', cust_recordBtn:'Record', cust_recordPaymentLabel:'Record Payment (₹)', cust_searchLabel:'Search customer', cust_searchPlaceholder:'Name or phone', cust_storeCreditAvailable:'Store Credit Available', cust_upiOption:'UPI', cust_winBack:'Win Back', dash_openVendorLedgerTooltip:'Open Vendor Ledger', firm_deactivateBtn:'Deactivate', firm_duplicatePrefixError:'Another firm already uses this invoice prefix — pick a different one so bills don\\\'t collide.', firm_gstinInlineLabel:'GSTIN: ', firm_inactiveTag:'Inactive', firm_invoicePrefixInline:'Invoice prefix: ', firm_invoiceSeriesHint:'Each firm keeps its own invoice series so bills from different firms never collide — use a distinct prefix for each one.', firm_multiFirmExplainer:'Running more than one business from this install — e.g. a Retail shop and a Wholesale shop? Add each one as a firm here. Once there are two or more, a "Working Firm" switcher appears in the sidebar and each firm gets its own completely separate products, customers, vendors, purchases and invoice numbers — nothing is shared between them. A new <strong>Transfer Stock</strong> tab appears under Inventory &amp; Stock to move goods from one firm\'s catalog to the other\'s, and the Dashboard, Sales, Trends and Accounts screens can still show a combined view across all firms for overall reporting. With just one firm, nothing here changes how the app works.', firm_nameLabel:'Firm Name *', firm_namePlaceholder:'e.g. Retail Shop, Wholesale Shop', firm_nameRequiredError:'Firm name is required', firm_nextInlineSep:' · Next: ', firm_noFirmsEmpty:'No firms yet — you\'re running a single shop, which is the default.', firm_reactivateBtn:'Reactivate', firm_workingFirmTag:'Working firm', inv_addItemBtn:'+ Add Item', inv_addProductBtn:'+ Add Product', inv_adjustmentsLogBtn:'Adjustments Log', inv_allBrandsOption:'All brands', inv_allCategoriesOption:'All categories', inv_anyColorOption:'Any color', inv_anySizeOption:'Any size', inv_applyAllVariantsBtn:'Apply to All Variants', inv_applyCategoryBtn:'Apply to Category', inv_barcodeLabelsPageTitle:'Barcode Labels', inv_barcodeModalHint:'Each variant gets its own barcode (from its SKU). Set how many copies of each label to print, then print the label sheet. Any USB/Bluetooth barcode scanner can then scan these into Billing.', inv_brandLabel:'Brand', inv_bulkDiscountSaleBtn:'Bulk Discount / Sale', inv_bulkToolsHint:'Update many products at once, or move your whole catalog in and out via CSV.', inv_clearAllFiltersBtn:'Clear All Filters', bd_title:'Bill design', bd_hint:'Pick how your printed bill looks. The preview below shows your own shop name.', bd_classic:'Classic box', bd_modern:'Clean modern', bd_minimal:'Minimal lines', bd_elegant:'Elegant serif', bd_bold:'Bold colour blocks', bd_receipt:'Receipt roll', bd_accent:'Bill accent colour', bd_accentReset:'Use design colour', bd_prevFmt:'Preview size', bd_prevA4:'A4 page', bd_prev80:'Roll 80 mm', bd_prev58:'Roll 58 mm', thm_title:'Colour theme', thm_hint:'Pick the colour that suits your shop. It changes the menu, buttons and tiles.', thm_saved:'Colour theme changed', fsz_label:'Bill footer text size', fsz_small:'Small', fsz_normal:'Normal', fsz_large:'Large', fsz_xl:'Extra large', bat_title:'Which batch is this piece from?', bat_hint:'Pick the batch you are actually handing over. Press the number, or click.', bat_old:'Old stock', bat_pcs:'pcs', bat_cost:'cost', bat_batches:'Batches', bat_batch:'Batch', bat_added:'added', inc_title:'Staff incentive on goods sold', inc_hint:'Staff earn a percentage of the goods they sell. Returns are cut from the staff member who sold that bill, on the day of the return.', inc_enable:'Turn on staff incentive', inc_defPct:'Default incentive % of revenue', inc_ovTitle:'Different % for a staff member (leave blank for default)', inc_save:'Save incentive settings', inc_report:'Staff incentive report', inc_saved:'Incentive settings saved', inc_addedBy:'Customer added by:', inc_earns:'earns {0}%', inc_date:'Date', inc_cust:'Customers added (total)', inc_bills:'Bills today', inc_rev:'Revenue from their customers', inc_pct:'Incentive %', inc_amt:'Incentive amount', inc_share:'Share of day revenue', inc_dayRev:'Total revenue of the day', inc_noCreator:'Net sales not linked to a listed staff member (owner / removed staff)', inc_off:'Staff incentive is turned off in Settings.', inc_none:'No staff added yet.', inc_chgTitle:'Sold by (staff)', inc_chgBtn:'Change', inc_chgDone:'Staff changed and logged', inc_chgHist:'Staff change history', inc_chgFrom:'from', inc_chgTo:'to', inc_chgBy:'by', inc_keyHint:'F3 = pick staff · 0 Owner, 1-9 staff · Enter = done', inc_pickLabel:'Sold by (staff)', inc_pickNone:'— Select staff —', inc_pickNeed:'Select which staff member made this sale', inc_billLine:'Incentive on this bill: {1} ({0}%)', inc_sold:'Goods sold', inc_retCut:'Returns (cut)', inc_net:'Net sales', inc_retNote:'Incentive = % of net sales. A return is cut from the incentive of the day it is returned, from the staff member who sold that bill; the day total can go negative.', inc_total:'Total incentive', set_capsTitle:'Customer names', set_capsLabel:'Always save customer names in CAPITAL LETTERS', set_capsConvert:'Convert existing customers to CAPITALS', set_capsDone:'{0} customer names converted', bcs_available:'Store credit available:', bcs_use:'Use store credit on this bill', bcs_willUse:'{0} will be adjusted at payment', bcs_tag:'Credit', bcs_udhari:'Pending udhari (due):', offer_title:'Offers (Buy X Get Y free)', offer_hint:'Automatic offers like Buy 1 Get 1 or Buy 2 Get 1. The billing screen gives the free pieces by itself and the bill shows them.', offer_addBtn:'+ Add offer', offer_none:'No offers yet.', offer_colOffer:'Offer', offer_colApplies:'Applies to', offer_colDates:'Valid', offer_buy:'Buy', offer_get:'Get', offer_free:'free', offer_newTitle:'New offer', offer_editTitle:'Edit offer', offer_buyLabel:'Customer buys (pieces)', offer_getLabel:'Gets free (pieces)', offer_example:'Buy 1 Get 1 = 1 and 1.   Buy 2 Get 1 = 2 and 1.', offer_nameLabel:'Offer name (optional)', offer_namePh:'e.g. Diwali Buy 2 Get 1', offer_appliesLabel:'Applies to', offer_scopeAll:'Whole shop (all items)', offer_scopeCat:'Category', offer_scopeProd:'One product', offer_prodPh:'Start typing the product name', offer_fromLabel:'Starts on (optional)', offer_toLabel:'Ends on (optional)', offer_rule:'In every group of (buy + get) matching pieces, the cheapest pieces are the free ones. The biller can switch offers off for one bill on the billing screen.', offer_needQty:'Enter the buy and get pieces (1 or more).', offer_badDates:'The end date is before the start date.', offer_pickCat:'Pick a category.', offer_pickProd:'Pick a product from the list.', offer_saved:'Offer saved.', offer_deleted:'Offer deleted.', offer_applyToggle:'Apply offers (Buy X Get Y)', offer_totalsLine:'Offer discount', offer_label:'Offer', lb_openWith:'Open the label window with', lb_openLast:'Last used', lb_saveDef:'Save as my default', lb_useDef:'Go back to my default', lb_defSaved:'Saved. This is now your default.', lb_noDef:'No default saved yet for this tag type.', lb_defStatusYes:'Your default is saved for this tag type (size, layout, printer, fields). The window opens with it every time.', lb_defStatusNo:'No default saved yet for this tag type. Set the size, layout and printer below, then press Save as my default.', bill_autoDiscToggle:'Apply automatic discount', bill_autoDiscOff:'OFF for this bill', print_totalQty:'Net quantity (all items)', print_totalItemsWord:'items', print_netRateNote:'Rate shown after discount', slr_btn:'Sales Report', slr_lessWord:'Less: ', slr_title:'Detailed Sales Report', slr_thisFY:'This Financial Year', slr_closeBtn:'Close', slr_print:'Print', slr_csv:'Download CSV', slr_noData:'No sales in this period.', slr_period:'Period', slr_generated:'Generated', slr_uncat:'Uncategorised', slr_total:'Total', slr_note:'Cancelled bills are left out of every figure except the Cancelled Bills list. Customer returns are counted on the day the return was made.', slr_secSummary:'Summary', slr_secPay:'Collections by payment mode', slr_secDay:'Day-wise sales', slr_secHour:'Sales by hour of the day', slr_secItem:'Item-wise sales', slr_secCat:'Category-wise sales', slr_secStaff:'Staff-wise sales', slr_secCust:'Customer-wise sales', slr_secGst:'GST summary (rate-wise)', slr_secDisc:'Discount report', slr_secRet:'Customer returns', slr_secCanc:'Cancelled bills', slr_secBills:'Bill-wise list', slr_grossSales:'Total before discount', slr_itemDisc:'Item discounts', slr_billDisc:'Bill-level discounts (tier / coupon / overall)', slr_afterDisc:'Total after discount', slr_charges:'Packaging + delivery charges', slr_grand:'Total billed (grand total)', slr_retLess:'Less: customer returns', slr_netSales:'Net sales after returns', slr_cashRefunded:'Money refunded to customers', slr_qtySold:'Total quantity sold', slr_distinct:'Different items sold', slr_avgQty:'Average items per bill', slr_credGiven:'Credit given (udhaar)', slr_credRecv:'Credit payments received', slr_pointsUsed:'Loyalty points redeemed (value)', slr_cancelled:'Cancelled bills', slr_cost:'Cost of goods sold (at current cost price)', slr_profit:'Estimated gross profit', slr_profitNote:'Profit is an estimate: after discounts, before GST, using each item\'s current cost price.', slr_cBefore:'Before disc.', slr_cDisc:'Discount', slr_cAfter:'After disc.', slr_cAvgRate:'Avg rate (after disc.)', slr_cCost:'Cost', slr_cProfit:'Profit', slr_cTax:'GST', slr_cTotal:'Total', slr_cTaxable:'Taxable value', slr_cRate:'GST rate', slr_cHour:'Hour', slr_cPay:'Payment', slr_cStaff:'Staff', slr_cShare:'% of sales', slr_cCoupon:'Coupon', slr_cReason:'Reason', slr_cItems:'Items', slr_cBills:'Bills', slr_cCredit:'On credit', slr_cDay:'Day', slr_cCgst:'CGST', slr_cSgst:'SGST', slr_cMode:'Mode', slr_cAmount:'Amount', slr_cRetValue:'Returns', slr_cNet:'Net after returns', slr_cCat:'Category', slr_cDateTime:'Date & time', slr_cMobile:'Mobile', slr_cRefund:'Refund', slr_cStockFirm:'Firm',
+    acct_accountantExportsDesc:'Best-effort exports to hand to your CA or accountant — a GSTR-1 JSON (B2C summary, in the general shape GST offline tools expect) and a Tally-compatible sales voucher XML. These are a starting point, not guaranteed direct-upload or direct-import ready: have your CA review ledger names, place of supply, and totals before filing or importing.', acct_accountantExportsHeading:'Accountant-Ready Exports', acct_accountantExportsTab:'Accountant Exports', acct_addExpenseBtn:'+ Add Expense', acct_addExpenseModalBtn:'Add Expense', acct_allCategoriesOption:'All Categories', acct_allMovements:'All Movements', acct_allTimeBtn:'All Time', acct_cancelBtn:'Cancel', acct_cashSalesFallback:'Cash Sales', acct_categoryLabel:'Category', acct_cgstCreditLabel:'CGST Credit', acct_cogsHeading:'Cost of Goods Sold', acct_csvDate:'Date', acct_csvInvoice:'Invoice', acct_csvMode:'Mode', acct_csvRowPurchases:'Purchases', acct_csvRowSales:'Sales', acct_csvType:'Type', acct_customerFallback:'Customer', acct_dayBookDesc:'Every money movement in and out — sales collected, vendor payments, customer credit collections, and expenses. Pick a single day or a range.', acct_dayBookHeading:'Day Book / Cash Book', acct_dayBookTab:'Day Book', acct_deleteBtn:'Delete', acct_deletingExpenseEntry:'Deleting an expense entry', acct_editBtn:'Edit', acct_entriesLabel:'Entries', acct_excessItcCarriedForward:'Excess ITC (carried forward)', acct_expAmountLabel:'Amount (₹) *', acct_expCategoryLabel:'Category *', acct_expDateLabel:'Date *', acct_expNotePlaceholder:'e.g. Shop electricity bill for September', acct_expReferenceLabel:'Reference (optional)', acct_expReferencePlaceholder:'e.g. receipt no., cheque no.', acct_expensesTab:'Expenses', acct_generatedCostApproxFootnote:'. Cost of goods approximated at current cost prices.', acct_generatedPrefix:'Generated ', acct_grossMarginPrefix:'Gross Margin: ', acct_grossProfit:'Gross Profit', acct_grossProfitParenPrefix:'Gross Profit (', acct_grossSalesExclGst:'Gross Sales (excl. GST)', acct_gstr1CsvBtn:'GSTR-1 CSV', acct_gstr1Desc:'Sales invoices broken down by GST rate — the data you hand to your CA or use to file GSTR-1. Assumes intra-state sales (CGST + SGST); adjust manually for interstate customers. Sales returns are not netted out here.', acct_gstr1Heading:'GSTR-1 — Outward Supplies', acct_gstr1JsonBtn:'GSTR-1 JSON (B2C)', acct_gstr3bDesc:'A monthly-style summary of output tax on sales, input tax credit from purchases, and the net GST payable. Sales/purchase returns are not netted out — verify with your CA before filing.', acct_gstr3bFootnote:'. Returns are not netted out — verify with your CA before filing.', acct_gstr3bHeading:'GSTR-3B Summary', acct_gstr3bPrintHeading:'GSTR-3B Summary — ', acct_inputTaxCreditOnPurchases:'Input Tax Credit (on Purchases)', acct_inputTaxCreditPurchasesTd:'Input Tax Credit (Purchases)', acct_invoiceWiseDetail:'Invoice-wise Detail', acct_invoicesInRange:'Invoices in Range', acct_invoicesLabel:'Invoices', acct_lastMonthBtn:'Last Month', acct_lessCostOfReturnedGoods:'Less: Cost of Returned Goods', acct_lessSalesReturns:'Less: Sales Returns', acct_marginSuffix:'% margin)', acct_miscellaneousCategory:'Miscellaneous', acct_myShopFallback:'My Shop', acct_netCashFlow:'Net Cash Flow', acct_netCogs:'Net COGS', acct_netGstPayable:'Net GST Payable', acct_netLoss:'Net Loss', acct_netMarginPrefix:'Net Margin: ', acct_netProfit:'Net Profit', acct_netRevenue:'Net Revenue', acct_nextDayBtn:'Next Day &rarr;', acct_noExpensesRecorded:'No expenses recorded for this period.', acct_noGstTaggedPurchases:'No GST-tagged purchases in this period.', acct_noInvoicesInPeriodRow:'No invoices in this period', acct_noMoneyMovements:'No money movements for this period.', acct_noSalesCollected:'No sales collected in this period.', acct_noneFallback:'None', acct_noteLabel:'Note', acct_operatingExpenses:'Operating Expenses', acct_outputTaxOnSales:'Output Tax (on Sales)', acct_outputTaxSalesTd:'Output Tax (Sales)', acct_periodLabel:'Period', acct_periodNow:'Now', acct_periodStart:'Start', acct_periodToJoiner:' to ', acct_pnlPrintDocTitleRaw:'Profit & Loss', acct_pnlPrintHeading:'Profit &amp; Loss — ', acct_prevDayBtn:'&larr; Previous Day', acct_printPnlBtn:'Print P&amp;L', acct_printSummaryBtn:'Print Summary', acct_profitLossDesc:'Revenue and cost of goods are calculated excluding GST. Cost of goods uses each item\'s current cost price — if cost prices have changed over time, older sales\' cost is approximated at today\'s cost price.', acct_profitLossTab:'Profit &amp; Loss', acct_purchasesByRateInputTax:'Purchases by Rate (Input Tax)', acct_rateWiseSummary:'Rate-wise Summary', acct_revenueHeading:'Revenue', acct_salesByRate:'Sales by Rate', acct_salesCollectedByMode:'Sales Collected by Mode', acct_sgstCreditLabel:'SGST Credit', acct_stateTipPrefix:'Tip: set your shop\'s ', acct_stateTipSuffix:' in Settings so the GSTR-1 export can fill in "Place of Supply" correctly.', acct_stateWordBold:'State', acct_tallyLedgerOutputCgstAt:'Output CGST @ ', acct_tallyLedgerOutputSgstAt:'Output SGST @ ', acct_tallyLedgerSalesAt:'Sales @ ', acct_tallySalesVouchersBtn:'Tally Sales Vouchers (XML)', acct_taxRateSummaryDesc:'Sales and purchases grouped by GST rate for quick reconciliation. Purchase GST only reflects invoices where a GST % was entered.', acct_taxRateSummaryHeading:'Tax Rate-wise Summary', acct_taxRateSummaryTab:'Tax Rate Summary', acct_taxableValueLabel:'Taxable Value', acct_thisMonthBtn:'This Month', acct_thisQuarterBtn:'This Quarter', acct_totalCgstLabel:'Total CGST', acct_totalExpensesLabel:'Total Expenses', acct_totalInputTaxCredit:'Total Input Tax Credit', acct_totalItc:'Total ITC', acct_totalOperatingExpenses:'Total Operating Expenses', acct_totalOutputTax:'Total Output Tax', acct_totalPaid:'Total Paid', acct_totalReceived:'Total Received', acct_totalSalesValue:'Total Sales Value', acct_totalSgstLabel:'Total SGST', acct_typeSale:'Sale', alter_addJobBtn:'Add Job', alter_chargesLabel:'Charges (₹)', alter_customerNameLabel:'Customer Name *', alter_deleteJobConfirmBody:'Delete this alteration job record? This cannot be undone.', alter_expectedPickupDateLabel:'Expected Pickup Date', alter_filterAll:'All', alter_filterDelivered:'Delivered', alter_filterPendingOnly:'Pending only', alter_filterPendingReady:'Pending &amp; Ready', alter_itemLabel:'Item (e.g. Blue Kurta, Saree Fall)', alter_markDeliveredBtn:'Mark Delivered', alter_markReadyBtn:'Mark Ready', alter_newJobBtn:'+ New Alteration Job', alter_noJobsEmpty:'No alteration jobs here.', alter_notesLabel:'Notes', alter_pendingTag:'Pending', alter_readyForPickup:'Ready for pickup', alter_receivedDateLabel:'Received Date', alter_showFilterLabel:'Show', alter_statusLabel:'Status', alter_workNeededLabel:'Work Needed (e.g. Take in waist, hem length)', bill_addNoteLink:'+ note', bill_automaticDiscount:'Automatic Discount', bill_billsToday:'Bills Today', bill_bookingsHint:'Take an advance against items a customer will collect later; the advance becomes store credit usable at pickup.', bill_cartEmptyHint:'Cart is empty. Click a product on the left to add it.', bill_cashCollectedToday:'Cash Collected Today', bill_couponPlaceholder:'e.g. FESTIVE10', bill_decreaseQty:'Decrease quantity', bill_deliveryAddress:'Delivery Address', bill_deliveryChargePlaceholder:'Delivery charge (₹)', bill_deliveryLabel:'Delivery', bill_discard:'Discard', bill_grandTotal:'Grand Total', bill_gst:'GST', bill_increaseQty:'Increase quantity', bill_invoicePhonePlaceholder:'Invoice number or phone number', bill_itemDiscounts:'Item Discounts', bill_labelHeldBillPrompt:'Label this held bill (optional):', bill_newAdvanceBooking:'+ New Advance Booking', bill_noMatchingProducts:'No matching products. Add products from the Inventory tab.', bill_noteExamplePlaceholder:'e.g. alter length, gift wrap', bill_notePrefix:'Note: ', bill_outOfStockParen:'(out of stock)', bill_packagingLabel:'Packaging', bill_quotationsHint:'Estimates for undecided customers — no stock or invoice is created until resumed and checked out.', bill_resume:'Resume', bill_returnLookupHint:'Look up a past bill by invoice number or customer phone to process a return or exchange.', bill_returnWithoutBillBtn:'Return Without Bill', bill_returnWithoutBillTooltip:'Process a return/exchange without the original invoice (needs owner approval)', bill_roundOff:'Round Off', bill_saleTag:'SALE', bill_salesToday:'Sales Today', bill_scannedPrefix:'Scanned: ', bill_subtotal:'Subtotal', bill_walkIn:'Walk-in', bill_walkInCustomerOption:'Walk-in customer', btn_saveChanges:'Save Changes', cust_addCustomerBtn:'+ Add Customer', cust_anniversaryLabel:'Anniversary (optional)', cust_birthdayLabel:'Birthday (optional)', cust_cardOption:'Card', cust_cashOption:'Cash', cust_creditHistoryTitle:'Credit History', cust_currentBalanceDue:'Current Balance Due', cust_daysAgoSuffix:' days ago', cust_exportLapsedListBtn:'Export Lapsed List (CSV)', cust_lapsedDaysLabel:'Consider "lapsed" after (days)', cust_ledgerBtn:'Ledger', cust_loyaltyPointsHistoryTitle:'Loyalty Points History', cust_loyaltyPointsLabel:'Loyalty Points', cust_newCustomersNote:'(first purchase in last 30 days)', cust_noCustomersPastThreshold:'No customers past this threshold — nice!', cust_noCustomersYet:'No customers yet.', cust_noNewCustomers30d:'No new customers in the last 30 days.', cust_noPurchaseHistoryYet:'No purchase history yet.', cust_oneDayAgo:'1 day ago', cust_pts:'pts', cust_recordBtn:'Record', cust_recordPaymentLabel:'Record Payment (₹)', cust_searchLabel:'Search customer', cust_searchPlaceholder:'Name or phone', cust_storeCreditAvailable:'Store Credit Available', cust_upiOption:'UPI', cust_winBack:'Win Back', dash_openVendorLedgerTooltip:'Open Vendor Ledger', firm_deactivateBtn:'Deactivate', firm_duplicatePrefixError:'Another firm already uses this invoice prefix — pick a different one so bills don\\\'t collide.', firm_gstinInlineLabel:'GSTIN: ', firm_inactiveTag:'Inactive', firm_invoicePrefixInline:'Invoice prefix: ', firm_invoiceSeriesHint:'Each firm keeps its own invoice series so bills from different firms never collide — use a distinct prefix for each one.', firm_multiFirmExplainer:'Running more than one business from this install — e.g. a Retail shop and a Wholesale shop? Add each one as a firm here. Once there are two or more, a "Working Firm" switcher appears in the sidebar and each firm gets its own completely separate products, customers, vendors, purchases and invoice numbers — nothing is shared between them. A new <strong>Transfer Stock</strong> tab appears under Inventory &amp; Stock to move goods from one firm\'s catalog to the other\'s, and the Dashboard, Sales, Trends and Accounts screens can still show a combined view across all firms for overall reporting. With just one firm, nothing here changes how the app works.', firm_nameLabel:'Firm Name *', firm_namePlaceholder:'e.g. Retail Shop, Wholesale Shop', firm_nameRequiredError:'Firm name is required', firm_nextInlineSep:' · Next: ', firm_noFirmsEmpty:'No firms yet — you\'re running a single shop, which is the default.', firm_reactivateBtn:'Reactivate', firm_workingFirmTag:'Working firm', inv_addItemBtn:'+ Add Item', inv_addProductBtn:'+ Add Product', inv_adjustmentsLogBtn:'Adjustments Log', inv_allBrandsOption:'All brands', inv_allCategoriesOption:'All categories', inv_anyColorOption:'Any color', inv_anySizeOption:'Any size', inv_applyAllVariantsBtn:'Apply to All Variants', inv_applyCategoryBtn:'Apply to Category', inv_barcodeLabelsPageTitle:'Barcode Labels', inv_barcodeModalHint:'Each variant gets its own barcode (from its SKU). Set how many copies of each label to print, then print the label sheet. Any USB/Bluetooth barcode scanner can then scan these into Billing.', inv_brandLabel:'Brand', inv_bulkDiscountSaleBtn:'Bulk Discount / Sale', inv_bulkToolsHint:'Update many products at once, or move your whole catalog in and out via CSV.', inv_clearAllFiltersBtn:'Clear All Filters',
+  cap_showingFirst:'Showing first {0} of {1} rows — pick a shorter period, or use Export CSV for all.',
+  cap_useSearch:'Use the search box to find anyone.',
+  mir_title:'Second copy of backups (pen drive / cloud folder)',
+  mir_hint:'If this computer\'s disk fails, backups kept only on it are lost too. Pick a folder on a pen drive or a Google Drive / OneDrive folder: every daily backup and year archive is copied there as well.',
+  mir_choose:'Choose folder…',
+  mir_copyNow:'Copy now',
+  mir_clear:'Stop copying',
+  mir_notSet:'Not set — backups exist only on this computer.',
+  mir_folder:'Second copy folder',
+  mir_lastOk:'Last copied',
+  mir_failed:'The last copy to the second folder failed. Is the pen drive plugged in?',
+  mir_fix:'Check now',
+  mir_saved:'Second copy saved ({0} files).',
+  mir_nudge:'Backups exist only on this computer. Choose a pen drive or cloud folder for a second copy.',
+  mir_setNow:'Set now',
+  mir_later:'Later',
+  fy_stepMirror:'Saving the second copy…',
+  fy_archSearchBtn:'Search archived years',
+  fy_archNoHit:'Not found in any archived year either.',
+  fy_archHitHint:'Found in an archive. Bringing it back lets you return or exchange it.',
+  fy_archUse:'Bring back & open',
+  fy_nudge:'Your working data has {0} bills. Close the finished financial year to keep the software fast.',
+  fy_nudgeBtn:'Close year…',
+  fy_cardTitle:'Financial year closing',
+  fy_cardHint:'Keeps the software fast for years. Closing a finished year saves its old bills to a checked archive file, removes them from daily use, and carries everything that still matters forward: customer dues, store credit, points and stock.',
+  fy_pickYear:'Financial year',
+  fy_closeYearBtn:'Close this year…',
+  fy_archivesBtn:'Archived years',
+  fy_status:'Working data has {0} bills (oldest {1}).',
+  fy_statusReady:'Years ready to close: {0}.',
+  fy_closeTitle:'Close everything up to financial year {0}',
+  fy_yearsIncluded:'Years included (older settled bills are archived together)',
+  fy_noMirror:'No second-copy folder is set. Choose one in Settings → Backup & Data so the archive also goes to a pen drive or cloud folder.',
+  fy_mirrorDone:'A second copy was saved to your backup folder.',
+  fy_closeExplain:'This will save a full backup, write this year\'s archive file, check it by reading it back, and only then remove the old records from daily use. You can open or restore the archive any time.',
+  fy_willArchive:'Will be archived',
+  fy_bills:'bills',
+  fy_returns:'returns',
+  fy_expenses:'expenses',
+  fy_stockLogs:'stock log entries',
+  fy_yearSales:'Sales in the archived bills',
+  fy_keptUnpaid:'Bills kept because the customer still owes money',
+  fy_keptRecent:'Bills kept because they are newer than this year or still inside the return period',
+  fy_keptExchange:'Bills kept because an exchange is pending',
+  fy_carried:'Carried forward as it is',
+  fy_dues:'Customer dues',
+  fy_storeCredit:'Store credit',
+  fy_points:'Points',
+  fy_stockQty:'Stock qty',
+  fy_stockValue:'Stock value (cost)',
+  fy_closeSafety:'If anything fails before the check passes, nothing is removed. Keep the archive file safe: copy the folder Documents\\Manokshmi ClothBill Backups to a pen drive or cloud drive.',
+  fy_typeClose:'Type CLOSE to confirm',
+  fy_typeCloseErr:'Type the word CLOSE to continue',
+  fy_closeBtn:'Close year & archive',
+  fy_closeWin:'Close',
+  fy_stepBackup:'Saving a full backup…',
+  fy_stepArchive:'Writing the archive file…',
+  fy_stepVerify:'Checking the archive file…',
+  fy_stepRemove:'Removing archived records from daily use…',
+  fy_verifyFailed:'The archive file did not pass the check.',
+  fy_failedSafe:'Nothing was removed. Your data is unchanged.',
+  fy_needDesktop:'Closing a year works only in the desktop app (it needs to save the archive file on this computer).',
+  fy_nothing:'Nothing to archive for this year yet.',
+  fy_done:'Year closed and archived.',
+  fy_archivesTitle:'Archived financial years',
+  fy_colYear:'Year',
+  fy_colClosed:'Closed on',
+  fy_colBills:'Bills',
+  fy_colSales:'Sales',
+  fy_incomplete:'incomplete',
+  fy_open:'Open',
+  fy_restore:'Restore',
+  fy_noArchives:'No year has been closed yet.',
+  fy_restoreConfirm:'Put this year\'s records back into daily use? (The archive file stays safe.)',
+  fy_restored:'Archive restored.',
+  fy_fileMissing:'Archive file not found in Documents\\Manokshmi ClothBill Backups.',
+  fy_archiveOf:'Archive FY {0}',
+  fy_carriedAtClose:'At closing',
+  fy_byMonth:'Month-wise',
+  fy_month:'Month',
+  fy_findBill:'Find an old bill',
+  fy_back:'Back',
+  clk_warn:"WARNING: this computer's date/time ({0}) is earlier than your last bill ({1}). Fix the Windows date & time now, otherwise new bills and reports will carry the wrong date.", bd_title:'Bill design', bd_hint:'Pick how your printed bill looks. The preview below shows your own shop name.', bd_classic:'Classic box', bd_modern:'Clean modern', bd_minimal:'Minimal lines', bd_elegant:'Elegant serif', bd_bold:'Bold colour blocks', bd_receipt:'Receipt roll', bd_accent:'Bill accent colour', bd_accentReset:'Use design colour', bd_prevFmt:'Preview size', bd_prevA4:'A4 page', bd_prev80:'Roll 80 mm', bd_prev58:'Roll 58 mm', thm_title:'Colour theme', thm_hint:'Pick the colour that suits your shop. It changes the menu, buttons and tiles.', thm_saved:'Colour theme changed', fsz_label:'Bill footer text size', fsz_small:'Small', fsz_normal:'Normal', fsz_large:'Large', fsz_xl:'Extra large', bat_title:'Which batch is this piece from?', bat_hint:'Pick the batch you are actually handing over. Press the number, or click.', bat_old:'Old stock', bat_pcs:'pcs', bat_cost:'cost', bat_batches:'Batches', bat_batch:'Batch', bat_added:'added', inc_title:'Staff incentive on goods sold', inc_hint:'Staff earn a percentage of the goods they sell. Returns are cut from the staff member who sold that bill, on the day of the return.', inc_enable:'Turn on staff incentive', inc_defPct:'Default incentive % of revenue', inc_ovTitle:'Different % for a staff member (leave blank for default)', inc_save:'Save incentive settings', inc_report:'Staff incentive report', inc_saved:'Incentive settings saved', inc_addedBy:'Customer added by:', inc_earns:'earns {0}%', inc_date:'Date', inc_cust:'Customers added (total)', inc_bills:'Bills today', inc_rev:'Revenue from their customers', inc_pct:'Incentive %', inc_amt:'Incentive amount', inc_share:'Share of day revenue', inc_dayRev:'Total revenue of the day', inc_noCreator:'Net sales not linked to a listed staff member (owner / removed staff)', inc_off:'Staff incentive is turned off in Settings.', inc_none:'No staff added yet.', inc_chgTitle:'Sold by (staff)', inc_chgBtn:'Change', inc_chgDone:'Staff changed and logged', inc_chgHist:'Staff change history', inc_chgFrom:'from', inc_chgTo:'to', inc_chgBy:'by', inc_keyHint:'F3 = pick staff · 0 Owner, 1-9 staff · Enter = done', inc_pickLabel:'Sold by (staff)', inc_pickNone:'— Select staff —', inc_pickNeed:'Select which staff member made this sale', inc_billLine:'Incentive on this bill: {1} ({0}%)', inc_sold:'Goods sold', inc_retCut:'Returns (cut)', inc_net:'Net sales', inc_retNote:'Incentive = % of net sales. A return is cut from the incentive of the day it is returned, from the staff member who sold that bill; the day total can go negative.', inc_total:'Total incentive', set_capsTitle:'Customer names', set_capsLabel:'Always save customer names in CAPITAL LETTERS', set_capsConvert:'Convert existing customers to CAPITALS', set_capsDone:'{0} customer names converted', bcs_available:'Store credit available:', bcs_use:'Use store credit on this bill', bcs_willUse:'{0} will be adjusted at payment', bcs_tag:'Credit', bcs_udhari:'Pending udhari (due):', offer_title:'Offers (Buy X Get Y free)', offer_hint:'Automatic offers like Buy 1 Get 1 or Buy 2 Get 1. The billing screen gives the free pieces by itself and the bill shows them.', offer_addBtn:'+ Add offer', offer_none:'No offers yet.', offer_colOffer:'Offer', offer_colApplies:'Applies to', offer_colDates:'Valid', offer_buy:'Buy', offer_get:'Get', offer_free:'free', offer_newTitle:'New offer', offer_editTitle:'Edit offer', offer_buyLabel:'Customer buys (pieces)', offer_getLabel:'Gets free (pieces)', offer_example:'Buy 1 Get 1 = 1 and 1.   Buy 2 Get 1 = 2 and 1.', offer_nameLabel:'Offer name (optional)', offer_namePh:'e.g. Diwali Buy 2 Get 1', offer_appliesLabel:'Applies to', offer_scopeAll:'Whole shop (all items)', offer_scopeCat:'Category', offer_scopeProd:'One product', offer_prodPh:'Start typing the product name', offer_fromLabel:'Starts on (optional)', offer_toLabel:'Ends on (optional)', offer_rule:'In every group of (buy + get) matching pieces, the cheapest pieces are the free ones. The biller can switch offers off for one bill on the billing screen.', offer_needQty:'Enter the buy and get pieces (1 or more).', offer_badDates:'The end date is before the start date.', offer_pickCat:'Pick a category.', offer_pickProd:'Pick a product from the list.', offer_saved:'Offer saved.', offer_deleted:'Offer deleted.', offer_applyToggle:'Apply offers (Buy X Get Y)', offer_totalsLine:'Offer discount', offer_label:'Offer', lb_openWith:'Open the label window with', lb_openLast:'Last used', lb_saveDef:'Save as my default', lb_useDef:'Go back to my default', lb_defSaved:'Saved. This is now your default.', lb_noDef:'No default saved yet for this tag type.', lb_defStatusYes:'Your default is saved for this tag type (size, layout, printer, fields). The window opens with it every time.', lb_defStatusNo:'No default saved yet for this tag type. Set the size, layout and printer below, then press Save as my default.', bill_autoDiscToggle:'Apply automatic discount', bill_autoDiscOff:'OFF for this bill', print_totalQty:'Net quantity (all items)', print_totalItemsWord:'items', print_netRateNote:'Rate shown after discount', slr_btn:'Sales Report', slr_lessWord:'Less: ', slr_title:'Detailed Sales Report', slr_thisFY:'This Financial Year', slr_closeBtn:'Close', slr_print:'Print', slr_csv:'Download CSV', slr_noData:'No sales in this period.', slr_period:'Period', slr_generated:'Generated', slr_uncat:'Uncategorised', slr_total:'Total', slr_note:'Cancelled bills are left out of every figure except the Cancelled Bills list. Customer returns are counted on the day the return was made.', slr_secSummary:'Summary', slr_secPay:'Collections by payment mode', slr_secDay:'Day-wise sales', slr_secHour:'Sales by hour of the day', slr_secItem:'Item-wise sales', slr_secCat:'Category-wise sales', slr_secStaff:'Staff-wise sales', slr_secCust:'Customer-wise sales', slr_secGst:'GST summary (rate-wise)', slr_secDisc:'Discount report', slr_secRet:'Customer returns', slr_secCanc:'Cancelled bills', slr_secBills:'Bill-wise list', slr_grossSales:'Total before discount', slr_itemDisc:'Item discounts', slr_billDisc:'Bill-level discounts (tier / coupon / overall)', slr_afterDisc:'Total after discount', slr_charges:'Packaging + delivery charges', slr_grand:'Total billed (grand total)', slr_retLess:'Less: customer returns', slr_netSales:'Net sales after returns', slr_cashRefunded:'Money refunded to customers', slr_qtySold:'Total quantity sold', slr_distinct:'Different items sold', slr_avgQty:'Average items per bill', slr_credGiven:'Credit given (udhaar)', slr_credRecv:'Credit payments received', slr_pointsUsed:'Loyalty points redeemed (value)', slr_cancelled:'Cancelled bills', slr_cost:'Cost of goods sold (at current cost price)', slr_profit:'Estimated gross profit', slr_profitNote:'Profit is an estimate: after discounts, before GST, using each item\'s current cost price.', slr_cBefore:'Before disc.', slr_cDisc:'Discount', slr_cAfter:'After disc.', slr_cAvgRate:'Avg rate (after disc.)', slr_cCost:'Cost', slr_cProfit:'Profit', slr_cTax:'GST', slr_cTotal:'Total', slr_cTaxable:'Taxable value', slr_cRate:'GST rate', slr_cHour:'Hour', slr_cPay:'Payment', slr_cStaff:'Staff', slr_cShare:'% of sales', slr_cCoupon:'Coupon', slr_cReason:'Reason', slr_cItems:'Items', slr_cBills:'Bills', slr_cCredit:'On credit', slr_cDay:'Day', slr_cCgst:'CGST', slr_cSgst:'SGST', slr_cMode:'Mode', slr_cAmount:'Amount', slr_cRetValue:'Returns', slr_cNet:'Net after returns', slr_cCat:'Category', slr_cDateTime:'Date & time', slr_cMobile:'Mobile', slr_cRefund:'Refund', slr_cStockFirm:'Firm',
     sales_searchPH:'Search bill: invoice no., customer, mobile, item or amount', sales_searchAllDates:'Searching all dates (date range ignored). Clear the box to go back.', sales_noSearchMatch:'No bill matches your search.',
     sales_inclCreditReceived:'incl. credit payments received:', sales_totalCollected:'Total collected',
     eb_itemsBtn:'Change items, quantity or discount', eb_itemsHint:'Opens this bill in Billing. When you finish, the old bill is cancelled (stock, credit and points come back) and a new bill is made. Payments are entered again.', eb_itemsConfirm:'Open this bill in Billing to change items, quantity or discount? Saving will cancel {0} and create a new bill with a new invoice number.', eb_itemsLoaded:'Bill loaded. Change what you need, then Confirm & Generate Bill.', eb_banner:'Editing {0}: saving will cancel {0} and make a new bill.', eb_cancelReason:'Edited — replaced by a new bill', eb_replacedTag:'Edited bill — replaces ', eb_notEnoughStock:'Not enough stock for the new quantity.',
@@ -2162,7 +2309,90 @@ const I18N = {
     bill_fullPrefix:'पूर्ण ',
     dv_Cash:'रोख', dv_UPI:'UPI', dv_Card:'कार्ड', dv_BankTransfer:'बँक ट्रान्सफर', dv_Cheque:'चेक', dv_Wallet:'वॉलेट', dv_Fabric:'कापड', dv_Accessories:'अ‍ॅक्सेसरीज', dv_Packaging:'पॅकेजिंग', dv_Trims:'ट्रिम्स', dv_Other:'इतर', dv_DefectiveDamaged:'सदोष / खराब', dv_WrongSizeorFit:'चुकीचा आकार किंवा फिट', dv_WrongColor:'चुकीचा रंग', dv_WrongItemDelivered:'चुकीची वस्तू दिली', dv_ChangedMind:'विचार बदलला', dv_Advance:'आगाऊ', chrome_switchUser:'बदला', chrome_darkMode:'डार्क मोड', chrome_lightMode:'लाइट मोड', chrome_roleOwnerSuffix:' — मालक', chrome_roleStaffSuffix:' — कर्मचारी',
     auth_setupOwnerPinTitle:'मालक PIN सेट करा', auth_setupOwnerPinSub:'हे सेटिंग्ज, विक्री/कल अहवाल आणि स्टॉक बदल सुरक्षित ठेवते. नंतर सेटिंग्जमधून मर्यादित कर्मचारी PIN जोडू शकता.', auth_choosePinLabel:'PIN निवडा (४–६ अंक)', auth_confirmPinLabel:'PIN ची खात्री करा', auth_createOwnerPinBtn:'मालक PIN तयार करा', auth_pinMustBe46:'PIN ४-६ अंकांचा असावा', auth_pinsDoNotMatch:'दोन्ही PIN जुळत नाहीत', auth_saveRecoveryTitle:'तुमचा रिकव्हरी कोड जतन करा', auth_newRecoveryTitle:'नवीन रिकव्हरी कोड', auth_recoverySub:'जर तुम्ही मालक PIN विसरलात, तर हा कोडच परत आत येण्याचा एकमेव मार्ग आहे. तो लिहून ठेवा किंवा स्क्रीनशॉट घ्या — तो पुन्हा दाखवला जाणार नाही.', auth_copyCodeBtn:'कोड कॉपी करा', auth_savedItContinueBtn:'जतन केला — पुढे चला', auth_resetOwnerPinTitle:'मालक PIN रीसेट करा', auth_resetSub:'मालक PIN प्रथम तयार करताना तुम्ही जतन केलेला रिकव्हरी कोड टाका.', auth_recoveryCodeLabel:'रिकव्हरी कोड', auth_resetPinBtn:'PIN रीसेट करा', auth_backToLoginBtn:'लॉगिनवर परत जा', auth_recoveryIncorrect:'तो रिकव्हरी कोड चुकीचा आहे', auth_newPinMustBe46:'नवीन PIN ४-६ अंकांचा असावा', auth_signInToContinue:'पुढे जाण्यासाठी साइन इन करा', auth_staffTab:'कर्मचारी', auth_loginBtn:'लॉगिन', auth_forgotPinBtn:'PIN विसरलात?', auth_noStaffProfiles:'अजून कर्मचारी प्रोफाइल नाहीत. मालकाला सेटिंग्जमधून एक जोडायला सांगा.', auth_staffMemberLabel:'कर्मचारी', auth_pinLabel:'PIN', auth_incorrectPin:'चुकीचा PIN', auth_defaultShopName:'कापड दुकान बिलिंग आणि व्यवस्थापन', auth_lostRecoveryHelp:'रिकव्हरी कोडही हरवला? तुमचा दुकानाचा डेटा तरीही सुरक्षित आहे — कोणा तांत्रिक व्यक्तीला ब्राउझर कन्सोल उघडायला सांगा (F12 दाबा), टाइप करा ', auth_lostRecoveryHelp2:' आणि Enter दाबा, मग हे पान पुन्हा लोड करा. त्याने फक्त PIN लॉक निघतो, तुमची उत्पादने, बिले किंवा ग्राहक कधीच नाहीत.',
-    acct_accountantExportsDesc:'तुमच्या CA किंवा अकाउंटंटला देण्यासाठीची उत्तम-प्रयत्न निर्यात — एक GSTR-1 JSON (B2C सारांश, GST ऑफलाईन टूल्सना अपेक्षित असलेल्या सर्वसाधारण स्वरूपात) आणि Tally-सुसंगत विक्री व्हाउचर XML. या फक्त सुरुवातीच्या फाईल्स आहेत, थेट अपलोड किंवा इम्पोर्टसाठी हमी दिलेल्या नाहीत — फाईल किंवा इम्पोर्ट करण्यापूर्वी खातेवहीची नावे, पुरवठ्याचे ठिकाण आणि एकूण रक्कम तुमच्या CA कडून तपासून घ्या.', acct_accountantExportsHeading:'अकाउंटंटसाठी तयार निर्यात', acct_accountantExportsTab:'अकाउंटंट निर्यात', acct_addExpenseBtn:'+ खर्च जोडा', acct_addExpenseModalBtn:'खर्च जोडा', acct_allCategoriesOption:'सर्व वर्ग', acct_allMovements:'सर्व व्यवहार', acct_allTimeBtn:'सर्व कालावधी', acct_cancelBtn:'रद्द करा', acct_cashSalesFallback:'रोख विक्री', acct_categoryLabel:'वर्ग', acct_cgstCreditLabel:'CGST क्रेडिट', acct_cogsHeading:'विकलेल्या मालाची किंमत', acct_csvDate:'दिनांक', acct_csvInvoice:'इनव्हॉइस', acct_csvMode:'पद्धत', acct_csvRowPurchases:'खरेदी', acct_csvRowSales:'विक्री', acct_csvType:'प्रकार', acct_customerFallback:'ग्राहक', acct_dayBookDesc:'आत-बाहेर होणारी प्रत्येक पैशांची हालचाल — जमा झालेली विक्री, पुरवठादारांना दिलेले पेमेंट, ग्राहकांकडून उधारी वसुली आणि खर्च. एक दिवस किंवा कालावधी निवडा.', acct_dayBookHeading:'डे बुक / कॅश बुक', acct_dayBookTab:'डे बुक', acct_deleteBtn:'हटवा', acct_deletingExpenseEntry:'खर्च नोंद हटवत आहे', acct_editBtn:'संपादित करा', acct_entriesLabel:'नोंदी', acct_excessItcCarriedForward:'जास्तीचे ITC (पुढे वर्ग केलेले)', acct_expAmountLabel:'रक्कम (₹) *', acct_expCategoryLabel:'वर्ग *', acct_expDateLabel:'दिनांक *', acct_expNotePlaceholder:'उदा. सप्टेंबर महिन्याचे दुकानाचे वीज बिल', acct_expReferenceLabel:'संदर्भ (ऐच्छिक)', acct_expReferencePlaceholder:'उदा. पावती क्र., धनादेश क्र.', acct_expensesTab:'खर्च', acct_generatedCostApproxFootnote:'. मालाची किंमत सध्याच्या किमतीनुसार अंदाजे मोजली आहे.', acct_generatedPrefix:'तयार केले ', acct_grossMarginPrefix:'एकूण मार्जिन: ', acct_grossProfit:'एकूण नफा', acct_grossProfitParenPrefix:'एकूण नफा (', acct_grossSalesExclGst:'एकूण विक्री (GST वगळून)', acct_gstr1CsvBtn:'GSTR-1 CSV', acct_gstr1Desc:'GST दरानुसार विभागलेली विक्री इनव्हॉइसेस — ही माहिती तुम्ही तुमच्या CA ला देऊ शकता किंवा GSTR-1 फाईल करण्यासाठी वापरू शकता. ही आकडेवारी राज्यांतर्गत विक्री (CGST + SGST) गृहीत धरते; इतर राज्यांतील ग्राहकांसाठी हाताने बदल करा. विक्री परतावा येथे वजा केलेला नाही.', acct_gstr1Heading:'GSTR-1 — बाह्य पुरवठा', acct_gstr1JsonBtn:'GSTR-1 JSON (B2C)', acct_gstr3bDesc:'विक्रीवरील आउटपुट कर, खरेदीवरील इनपुट टॅक्स क्रेडिट आणि देय निव्वळ GST यांचा महिन्यासारखा सारांश. विक्री/खरेदी परतावा येथे वजा केलेला नाही — फाईल करण्यापूर्वी तुमच्या CA कडून खात्री करून घ्या.', acct_gstr3bFootnote:'. रिटर्न्स वजा केलेले नाहीत — फाईल करण्यापूर्वी तुमच्या CA कडून खात्री करून घ्या.', acct_gstr3bHeading:'GSTR-3B सारांश', acct_gstr3bPrintHeading:'GSTR-3B सारांश — ', acct_inputTaxCreditOnPurchases:'इनपुट टॅक्स क्रेडिट (खरेदीवरील)', acct_inputTaxCreditPurchasesTd:'इनपुट टॅक्स क्रेडिट (खरेदी)', acct_invoiceWiseDetail:'इनव्हॉइसनिहाय तपशील', acct_invoicesInRange:'कालावधीतील इनव्हॉइसेस', acct_invoicesLabel:'इनव्हॉइसेस', acct_lastMonthBtn:'मागील महिना', acct_lessCostOfReturnedGoods:'वजा: परत केलेल्या मालाची किंमत', acct_lessSalesReturns:'वजा: विक्री परतावा', acct_marginSuffix:'% मार्जिन)', acct_miscellaneousCategory:'विविध', acct_myShopFallback:'माझे दुकान', acct_netCashFlow:'निव्वळ रोख प्रवाह', acct_netCogs:'निव्वळ COGS', acct_netGstPayable:'देय निव्वळ GST', acct_netLoss:'निव्वळ तोटा', acct_netMarginPrefix:'निव्वळ मार्जिन: ', acct_netProfit:'निव्वळ नफा', acct_netRevenue:'निव्वळ महसूल', acct_nextDayBtn:'पुढील दिवस &rarr;', acct_noExpensesRecorded:'या कालावधीसाठी कोणताही खर्च नोंदवलेला नाही.', acct_noGstTaggedPurchases:'या कालावधीत GST नोंदवलेली कोणतीही खरेदी नाही.', acct_noInvoicesInPeriodRow:'या कालावधीत कोणतीही इनव्हॉइस नाहीत', acct_noMoneyMovements:'या कालावधीसाठी कोणतेही पैशांचे व्यवहार नाहीत.', acct_noSalesCollected:'या कालावधीत कोणतीही विक्री जमा झालेली नाही.', acct_noneFallback:'काहीही नाही', acct_noteLabel:'टीप', acct_operatingExpenses:'परिचालन खर्च', acct_outputTaxOnSales:'आउटपुट कर (विक्रीवरील)', acct_outputTaxSalesTd:'आउटपुट कर (विक्री)', acct_periodLabel:'कालावधी', acct_periodNow:'आत्तापर्यंत', acct_periodStart:'सुरुवात', acct_periodToJoiner:' ते ', acct_pnlPrintDocTitleRaw:'नफा आणि तोटा', acct_pnlPrintHeading:'नफा आणि तोटा — ', acct_prevDayBtn:'&larr; मागील दिवस', acct_printPnlBtn:'नफा-तोटा प्रिंट करा', acct_printSummaryBtn:'सारांश प्रिंट करा', acct_profitLossDesc:'महसूल आणि मालाची किंमत GST वगळून मोजली आहे. मालाच्या किमतीसाठी प्रत्येक वस्तूची सध्याची किंमत वापरली जाते — जर किमती वेळोवेळी बदलल्या असतील, तर जुन्या विक्रीची किंमत आजच्या किमतीनुसार अंदाजे मोजली जाते.', acct_profitLossTab:'नफा आणि तोटा', acct_purchasesByRateInputTax:'दरानुसार खरेदी (इनपुट टॅक्स)', acct_rateWiseSummary:'दरनिहाय सारांश', acct_revenueHeading:'महसूल', acct_salesByRate:'दरानुसार विक्री', acct_salesCollectedByMode:'पद्धतीनुसार जमा झालेली विक्री', acct_sgstCreditLabel:'SGST क्रेडिट', acct_stateTipPrefix:'टीप: तुमच्या दुकानाचे ', acct_stateTipSuffix:' सेटिंग्जमध्ये सेट करा, जेणेकरून GSTR-1 निर्यातीत "Place of Supply" बरोबर भरले जाईल.', acct_stateWordBold:'राज्य', acct_tallyLedgerOutputCgstAt:'आउटपुट CGST @ ', acct_tallyLedgerOutputSgstAt:'आउटपुट SGST @ ', acct_tallyLedgerSalesAt:'विक्री @ ', acct_tallySalesVouchersBtn:'Tally विक्री व्हाउचर्स (XML)', acct_taxRateSummaryDesc:'जलद ताळमेळीसाठी विक्री आणि खरेदी GST दरानुसार गटबद्ध केली आहे. ज्या इनव्हॉइसमध्ये GST % नोंदवले आहे तेवढीच खरेदीवरील GST आकडेवारी येथे दिसते.', acct_taxRateSummaryHeading:'कर दरनिहाय सारांश', acct_taxRateSummaryTab:'कर दर सारांश', acct_taxableValueLabel:'करपात्र मूल्य', acct_thisMonthBtn:'या महिन्यात', acct_thisQuarterBtn:'या तिमाहीत', acct_totalCgstLabel:'एकूण CGST', acct_totalExpensesLabel:'एकूण खर्च', acct_totalInputTaxCredit:'एकूण इनपुट टॅक्स क्रेडिट', acct_totalItc:'एकूण ITC', acct_totalOperatingExpenses:'एकूण परिचालन खर्च', acct_totalOutputTax:'एकूण आउटपुट कर', acct_totalPaid:'एकूण भरलेले', acct_totalReceived:'एकूण प्राप्त', acct_totalSalesValue:'एकूण विक्री मूल्य', acct_totalSgstLabel:'एकूण SGST', acct_typeSale:'विक्री', alter_addJobBtn:'जॉब जोडा', alter_chargesLabel:'शुल्क (₹)', alter_customerNameLabel:'ग्राहकाचे नाव *', alter_deleteJobConfirmBody:'हा अल्टरेशन जॉब रेकॉर्ड हटवायचा? ही क्रिया पूर्ववत करता येणार नाही.', alter_expectedPickupDateLabel:'अपेक्षित पिकअप तारीख', alter_filterAll:'सर्व', alter_filterDelivered:'डिलिव्हर झाले', alter_filterPendingOnly:'फक्त प्रलंबित', alter_filterPendingReady:'प्रलंबित &amp; तयार', alter_itemLabel:'वस्तू (उदा. ब्लू कुर्ता, साडी फॉल)', alter_markDeliveredBtn:'डिलिव्हर झाले असे चिन्हांकित करा', alter_markReadyBtn:'तयार म्हणून चिन्हांकित करा', alter_newJobBtn:'+ नवीन अल्टरेशन जॉब', alter_noJobsEmpty:'इथे कोणतेही अल्टरेशन जॉब नाहीत.', alter_notesLabel:'टीप', alter_pendingTag:'प्रलंबित', alter_readyForPickup:'पिकअपसाठी तयार', alter_receivedDateLabel:'प्राप्त तारीख', alter_showFilterLabel:'दाखवा', alter_statusLabel:'स्थिती', alter_workNeededLabel:'आवश्यक काम (उदा. कंबर आत घेणे, हेम लांबी)', bill_addNoteLink:'+ टीप', bill_automaticDiscount:'स्वयंचलित सूट', bill_billsToday:'आजची बिले', bill_bookingsHint:'ग्राहक नंतर घेऊन जाणार असलेल्या वस्तूंसाठी आगाऊ रक्कम घ्या; ती आगाऊ रक्कम पिकअपच्या वेळी वापरता येणारे स्टोअर क्रेडिट बनते.', bill_cartEmptyHint:'कार्ट रिकामी आहे. जोडण्यासाठी डावीकडील उत्पादनावर क्लिक करा.', bill_cashCollectedToday:'आज जमा झालेली रोकड', bill_couponPlaceholder:'उदा. FESTIVE10', bill_decreaseQty:'प्रमाण कमी करा', bill_deliveryAddress:'डिलिव्हरी पत्ता', bill_deliveryChargePlaceholder:'डिलिव्हरी शुल्क (₹)', bill_deliveryLabel:'डिलिव्हरी', bill_discard:'काढून टाका', bill_grandTotal:'एकूण रक्कम', bill_gst:'GST', bill_increaseQty:'प्रमाण वाढवा', bill_invoicePhonePlaceholder:'इनव्हॉइस नंबर किंवा फोन नंबर', bill_itemDiscounts:'वस्तूंवरील सूट', bill_labelHeldBillPrompt:'या थांबवलेल्या बिलाला लेबल द्या (ऐच्छिक):', bill_newAdvanceBooking:'+ नवीन आगाऊ बुकिंग', bill_noMatchingProducts:'जुळणारी उत्पादने नाहीत. इन्व्हेंटरी टॅबमधून उत्पादने जोडा.', bill_noteExamplePlaceholder:'उदा. लांबी बदल, गिफ्ट रॅप', bill_notePrefix:'टीप: ', bill_outOfStockParen:'(स्टॉक संपला)', bill_packagingLabel:'पॅकिंग', bill_quotationsHint:'अनिश्चित ग्राहकांसाठी अंदाजपत्रके — पुन्हा सुरू करून चेकआउट होईपर्यंत कोणताही स्टॉक किंवा इनव्हॉइस तयार होत नाही.', bill_resume:'पुन्हा सुरू करा', bill_returnLookupHint:'परत किंवा बदली करण्यासाठी इनव्हॉइस नंबर किंवा ग्राहकाच्या फोन नंबरने जुने बिल शोधा.', bill_returnWithoutBillBtn:'बिलाशिवाय परत', bill_returnWithoutBillTooltip:'मूळ इनव्हॉइसशिवाय परत/बदली करा (मालकाची मंजुरी आवश्यक)', bill_roundOff:'राउंड ऑफ', bill_saleTag:'सेल', bill_salesToday:'आजची विक्री', bill_scannedPrefix:'स्कॅन केले: ', bill_subtotal:'उपएकूण', bill_walkIn:'वॉक-इन', bill_walkInCustomerOption:'वॉक-इन ग्राहक', btn_saveChanges:'बदल जतन करा', cust_addCustomerBtn:'+ ग्राहक जोडा', cust_anniversaryLabel:'लग्नवाढदिवस (ऐच्छिक)', cust_birthdayLabel:'वाढदिवस (ऐच्छिक)', cust_cardOption:'कार्ड', cust_cashOption:'रोख', cust_creditHistoryTitle:'उधारी इतिहास', cust_currentBalanceDue:'सध्याची देय शिल्लक', cust_daysAgoSuffix:' दिवसांपूर्वी', cust_exportLapsedListBtn:'निष्क्रिय यादी निर्यात करा (CSV)', cust_lapsedDaysLabel:'"निष्क्रिय" समजण्यासाठी दिवस', cust_ledgerBtn:'खातेवही', cust_loyaltyPointsHistoryTitle:'लॉयल्टी पॉइंट्स इतिहास', cust_loyaltyPointsLabel:'लॉयल्टी पॉइंट्स', cust_newCustomersNote:'(शेवटच्या ३० दिवसांतील पहिली खरेदी)', cust_noCustomersPastThreshold:'या मर्यादेपेक्षा जास्त काळ निष्क्रिय ग्राहक नाहीत — छान!', cust_noCustomersYet:'अजून कोणतेही ग्राहक नाहीत.', cust_noNewCustomers30d:'शेवटच्या ३० दिवसांत कोणतेही नवीन ग्राहक नाहीत.', cust_noPurchaseHistoryYet:'अजून कोणताही खरेदी इतिहास नाही.', cust_oneDayAgo:'१ दिवसापूर्वी', cust_pts:'पॉइंट्स', cust_recordBtn:'नोंदवा', cust_recordPaymentLabel:'पेमेंट नोंदवा (₹)', cust_searchLabel:'ग्राहक शोधा', cust_searchPlaceholder:'नाव किंवा फोन', cust_storeCreditAvailable:'उपलब्ध स्टोअर क्रेडिट', cust_upiOption:'UPI', cust_winBack:'पुन्हा जोडा', dash_openVendorLedgerTooltip:'पुरवठादार खातेवही उघडा', firm_deactivateBtn:'निष्क्रिय करा', firm_duplicatePrefixError:'दुसऱ्या फर्मने आधीच हा इनव्हॉइस प्रीफिक्स वापरला आहे — बिलांची टक्कर होऊ नये म्हणून वेगळा प्रीफिक्स निवडा.', firm_gstinInlineLabel:'GSTIN: ', firm_inactiveTag:'निष्क्रिय', firm_invoicePrefixInline:'इनव्हॉइस प्रीफिक्स: ', firm_invoiceSeriesHint:'प्रत्येक फर्मची स्वतःची इनव्हॉइस मालिका असते जेणेकरून वेगवेगळ्या फर्म्सची बिले एकमेकांशी टक्कर घेणार नाहीत — प्रत्येकासाठी वेगळा प्रीफिक्स वापरा.', firm_multiFirmExplainer:'या इन्स्टॉलमधून एकापेक्षा जास्त व्यवसाय चालवत आहात — उदा. रिटेल शॉप आणि होलसेल शॉप? प्रत्येकाला इथे एक फर्म म्हणून जोडा. दोन किंवा अधिक फर्म्स झाल्यावर, साइडबारमध्ये "कार्यरत फर्म" स्विचर दिसेल आणि प्रत्येक फर्मला स्वतःची पूर्णपणे वेगळी उत्पादने, ग्राहक, पुरवठादार, खरेदी आणि इनव्हॉइस क्रमांक मिळतील — त्यांच्यामध्ये काहीही शेअर केले जाणार नाही. इन्व्हेंटरी &amp; स्टॉक अंतर्गत एक नवीन <strong>स्टॉक ट्रान्सफर</strong> टॅब दिसेल, ज्याद्वारे एका फर्मच्या कॅटलॉगमधून दुसऱ्या फर्मच्या कॅटलॉगमध्ये माल हलवता येईल, आणि डॅशबोर्ड, विक्री, कल आणि हिशोब स्क्रीन्स एकूण अहवालासाठी सर्व फर्म्सचे एकत्रित दृश्य दाखवू शकतील. फक्त एकच फर्म असल्यास, इथे काहीही बदलल्याने अ‍ॅप कसे काम करते यावर परिणाम होणार नाही.', firm_nameLabel:'फर्मचे नाव *', firm_namePlaceholder:'उदा. रिटेल शॉप, होलसेल शॉप', firm_nameRequiredError:'फर्मचे नाव आवश्यक आहे', firm_nextInlineSep:' · पुढील: ', firm_noFirmsEmpty:'अजून कोणतीही फर्म नाही — तुम्ही सध्या एकच दुकान चालवत आहात, जो डिफॉल्ट पर्याय आहे.', firm_reactivateBtn:'पुन्हा सक्रिय करा', firm_workingFirmTag:'कार्यरत फर्म', inv_addItemBtn:'+ वस्तू जोडा', inv_addProductBtn:'+ उत्पादन जोडा', inv_adjustmentsLogBtn:'समायोजन नोंद', inv_allBrandsOption:'सर्व ब्रँड्स', inv_allCategoriesOption:'सर्व वर्ग', inv_anyColorOption:'कोणताही रंग', inv_anySizeOption:'कोणताही आकार', inv_applyAllVariantsBtn:'सर्व व्हेरिएंट्सना लागू करा', inv_applyCategoryBtn:'वर्गाला लागू करा', inv_barcodeLabelsPageTitle:'बारकोड लेबल्स', inv_barcodeModalHint:'प्रत्येक व्हेरिएंटला स्वतःचा बारकोड मिळतो (त्याच्या SKU वरून). प्रत्येक लेबलच्या किती प्रती छापायच्या ते ठरवा, नंतर लेबल शीट प्रिंट करा. कोणताही USB/ब्लूटूथ बारकोड स्कॅनर नंतर हे बिलिंगमध्ये स्कॅन करू शकतो.', inv_brandLabel:'ब्रँड', inv_bulkDiscountSaleBtn:'बल्क सूट / सेल', inv_bulkToolsHint:'एकाच वेळी अनेक उत्पादने अद्ययावत करा, किंवा CSV द्वारे संपूर्ण कॅटलॉग आयात/निर्यात करा.', inv_clearAllFiltersBtn:'सर्व फिल्टर्स रिकामे करा', bd_title:'बिल डिझाइन', bd_hint:'छापील बिल कसे दिसावे ते निवडा. खालील प्रिव्ह्यूमध्ये तुमच्या दुकानाचे नाव दिसते.', bd_classic:'क्लासिक बॉक्स', bd_modern:'आधुनिक स्वच्छ', bd_minimal:'मिनिमल रेषा', bd_elegant:'एलिगंट सेरिफ', bd_bold:'ठळक रंग ब्लॉक्स', bd_receipt:'रिसीट रोल', bd_accent:'बिलचा रंग', bd_accentReset:'डिझाइनचा रंग वापरा', bd_prevFmt:'प्रिव्ह्यू आकार', bd_prevA4:'A4 पान', bd_prev80:'रोल ८० मिमी', bd_prev58:'रोल ५८ मिमी', thm_title:'रंगसंगती', thm_hint:'तुमच्या दुकानाला शोभेल असा रंग निवडा. मेनू, बटणे व टाइल्सचा रंग बदलतो.', thm_saved:'रंगसंगती बदलली', fsz_label:'बिल फूटर मजकुराचा आकार', fsz_small:'लहान', fsz_normal:'सामान्य', fsz_large:'मोठा', fsz_xl:'खूप मोठा', bat_title:'हा माल कोणत्या बॅचचा आहे?', bat_hint:'प्रत्यक्ष देत असलेली बॅच निवडा. नंबर दाबा किंवा क्लिक करा.', bat_old:'जुना माल', bat_pcs:'नग', bat_cost:'खरेदी', bat_batches:'बॅचेस', bat_batch:'बॅच', bat_added:'जमा', inc_title:'स्टाफ विक्री इन्सेंटिव्ह', inc_hint:'स्टाफने विकलेल्या मालाच्या काही टक्के त्याला मिळतात. रिटर्न आल्यास त्या दिवशी ते बिल विकणाऱ्या स्टाफच्या इन्सेंटिव्हमधून वजा होतात.', inc_enable:'स्टाफ इन्सेंटिव्ह चालू करा', inc_defPct:'डिफॉल्ट इन्सेंटिव्ह % (महसुलाचा)', inc_ovTitle:'विशिष्ट स्टाफसाठी वेगळा % (रिकामे = डिफॉल्ट)', inc_save:'इन्सेंटिव्ह सेटिंग्ज सेव्ह करा', inc_report:'स्टाफ इन्सेंटिव्ह रिपोर्ट', inc_saved:'इन्सेंटिव्ह सेटिंग्ज सेव्ह झाल्या', inc_addedBy:'ग्राहक जोडणारा:', inc_earns:'{0}% मिळतो', inc_date:'तारीख', inc_cust:'जोडलेले ग्राहक (एकूण)', inc_bills:'आजची बिले', inc_rev:'त्यांच्या ग्राहकांचा महसूल', inc_pct:'इन्सेंटिव्ह %', inc_amt:'इन्सेंटिव्ह रक्कम', inc_share:'दिवसाच्या महसुलातील वाटा', inc_dayRev:'दिवसाचा एकूण महसूल', inc_noCreator:'यादीतील स्टाफशी न जोडलेली निव्वळ विक्री (मालक / काढलेला स्टाफ)', inc_off:'सेटिंग्जमध्ये स्टाफ इन्सेंटिव्ह बंद आहे.', inc_none:'अजून स्टाफ जोडलेला नाही.', inc_chgTitle:'विक्री करणारा (स्टाफ)', inc_chgBtn:'बदला', inc_chgDone:'स्टाफ बदलला व नोंदवला', inc_chgHist:'स्टाफ बदलाचा इतिहास', inc_chgFrom:'कडून', inc_chgTo:'कडे', inc_chgBy:'बदल करणारा', inc_keyHint:'F3 = स्टाफ निवडा · 0 मालक, 1-9 स्टाफ · Enter = पूर्ण', inc_pickLabel:'विक्री कोणी केली (स्टाफ)', inc_pickNone:'— स्टाफ निवडा —', inc_pickNeed:'ही विक्री कोणत्या स्टाफने केली ते निवडा', inc_billLine:'या बिलावरील इन्सेंटिव्ह: {1} ({0}%)', inc_sold:'विकलेला माल', inc_retCut:'रिटर्न (वजा)', inc_net:'निव्वळ विक्री', inc_retNote:'इन्सेंटिव्ह = निव्वळ विक्रीचा %. रिटर्न ज्या दिवशी येतो त्या दिवशीच्या इन्सेंटिव्हमधून, ते बिल विकणाऱ्या स्टाफकडून वजा होतो; दिवसाचा आकडा उणे होऊ शकतो.', inc_total:'एकूण इन्सेंटिव्ह', set_capsTitle:'ग्राहकांची नावे', set_capsLabel:'ग्राहकांची नावे नेहमी कॅपिटल अक्षरांत सेव्ह करा', set_capsConvert:'जुनी ग्राहक नावे कॅपिटलमध्ये बदला', set_capsDone:'{0} ग्राहकांची नावे बदलली', bcs_available:'उपलब्ध स्टोअर क्रेडिट:', bcs_use:'या बिलावर स्टोअर क्रेडिट वापरा', bcs_willUse:'{0} पेमेंटवेळी वजा होईल', bcs_tag:'क्रेडिट', bcs_udhari:'बाकी उधारी:', offer_title:'ऑफर्स (X घ्या Y मोफत)', offer_hint:'१ घ्या १ मोफत किंवा २ घ्या १ मोफत असे आपोआप लागणारे ऑफर्स. बिलिंग स्क्रीन मोफत नग आपोआप देते आणि बिलावर दिसतात.', offer_addBtn:'+ ऑफर जोडा', offer_none:'अजून ऑफर नाही.', offer_colOffer:'ऑफर', offer_colApplies:'कशावर लागू', offer_colDates:'मुदत', offer_buy:'घ्या', offer_get:'मिळवा', offer_free:'मोफत', offer_newTitle:'नवीन ऑफर', offer_editTitle:'ऑफर बदला', offer_buyLabel:'ग्राहक घेतो (नग)', offer_getLabel:'मोफत मिळतात (नग)', offer_example:'१ घ्या १ मोफत = १ आणि १.   २ घ्या १ मोफत = २ आणि १.', offer_nameLabel:'ऑफरचे नाव (ऐच्छिक)', offer_namePh:'उदा. दिवाळी २ घ्या १ मोफत', offer_appliesLabel:'कशावर लागू', offer_scopeAll:'संपूर्ण दुकान (सर्व वस्तू)', offer_scopeCat:'वर्ग', offer_scopeProd:'एक वस्तू', offer_prodPh:'वस्तूचे नाव लिहायला सुरू करा', offer_fromLabel:'सुरू होण्याची तारीख (ऐच्छिक)', offer_toLabel:'संपण्याची तारीख (ऐच्छिक)', offer_rule:'(घ्या + मोफत) जुळणाऱ्या नगांच्या प्रत्येक गटात सर्वात स्वस्त नग मोफत ठरतात. बिलिंग स्क्रीनवर बिलर एका बिलासाठी ऑफर बंद करू शकतो.', offer_needQty:'घ्यायचे आणि मोफत नग भरा (१ किंवा जास्त).', offer_badDates:'शेवटची तारीख सुरुवातीच्या आधीची आहे.', offer_pickCat:'वर्ग निवडा.', offer_pickProd:'यादीतून वस्तू निवडा.', offer_saved:'ऑफर सेव्ह झाली.', offer_deleted:'ऑफर डिलीट झाली.', offer_applyToggle:'ऑफर्स लागू करा (X घ्या Y मोफत)', offer_totalsLine:'ऑफर सूट', offer_label:'ऑफर', lb_openWith:'लेबल विंडो या प्रकाराने उघडा', lb_openLast:'शेवटी वापरलेला', lb_saveDef:'माझा डीफॉल्ट म्हणून सेव्ह करा', lb_useDef:'माझ्या डीफॉल्टवर परत जा', lb_defSaved:'सेव्ह झाले. हा आता तुमचा डीफॉल्ट आहे.', lb_noDef:'या टॅग प्रकारासाठी अजून डीफॉल्ट सेव्ह केलेला नाही.', lb_defStatusYes:'या टॅग प्रकारासाठी तुमचा डीफॉल्ट सेव्ह आहे (साइज, लेआउट, प्रिंटर, फील्ड). विंडो नेहमी त्यानेच उघडते.', lb_defStatusNo:'या टॅग प्रकारासाठी अजून डीफॉल्ट सेव्ह नाही. खाली साइज, लेआउट आणि प्रिंटर ठरवा, मग "माझा डीफॉल्ट म्हणून सेव्ह करा" दाबा.', bill_autoDiscToggle:'स्वयंचलित सूट लागू करा', bill_autoDiscOff:'या बिलासाठी बंद', print_totalQty:'एकूण नग (सर्व वस्तू)', print_totalItemsWord:'वस्तू', print_netRateNote:'दर सवलतीनंतरचा दाखवला आहे', slr_btn:'विक्री अहवाल', slr_lessWord:'वजा: ', slr_title:'सविस्तर विक्री अहवाल', slr_thisFY:'या आर्थिक वर्षात', slr_closeBtn:'बंद करा', slr_print:'प्रिंट', slr_csv:'CSV डाउनलोड करा', slr_noData:'या कालावधीत विक्री नाही.', slr_period:'कालावधी', slr_generated:'तयार केले', slr_uncat:'वर्ग नसलेले', slr_total:'एकूण', slr_note:'रद्द केलेली बिले "रद्द बिले" यादी सोडून कोणत्याही आकडेवारीत धरलेली नाहीत. ग्राहक परतावा तो ज्या दिवशी झाला त्याच दिवशी धरला आहे.', slr_secSummary:'सारांश', slr_secPay:'पेमेंट पद्धतीनुसार जमा रक्कम', slr_secDay:'दिवसनिहाय विक्री', slr_secHour:'दिवसातील तासानुसार विक्री', slr_secItem:'वस्तूनिहाय विक्री', slr_secCat:'वर्गनिहाय विक्री', slr_secStaff:'कर्मचारीनिहाय विक्री', slr_secCust:'ग्राहकनिहाय विक्री', slr_secGst:'GST सारांश (दरनिहाय)', slr_secDisc:'सवलत अहवाल', slr_secRet:'ग्राहक परतावा', slr_secCanc:'रद्द केलेली बिले', slr_secBills:'बिलनिहाय यादी', slr_grossSales:'सवलतीपूर्वी एकूण', slr_itemDisc:'वस्तूंवरील सूट', slr_billDisc:'बिलावरील सूट (टियर / कूपन / एकूण)', slr_afterDisc:'सवलतीनंतर एकूण', slr_charges:'पॅकिंग + डिलिव्हरी शुल्क', slr_grand:'एकूण बिल रक्कम', slr_retLess:'वजा: ग्राहक परतावा', slr_netSales:'परताव्यानंतर निव्वळ विक्री', slr_cashRefunded:'ग्राहकांना परत दिलेली रक्कम', slr_qtySold:'विकलेले एकूण नग', slr_distinct:'विकलेल्या वेगवेगळ्या वस्तू', slr_avgQty:'प्रति बिल सरासरी नग', slr_credGiven:'दिलेली उधारी', slr_credRecv:'उधारीची वसुली', slr_pointsUsed:'वापरलेले लॉयल्टी पॉइंट्स (किंमत)', slr_cancelled:'रद्द केलेली बिले', slr_cost:'विकलेल्या मालाची किंमत (सध्याच्या खरेदी किमतीनुसार)', slr_profit:'अंदाजे एकूण नफा', slr_profitNote:'नफा हा अंदाज आहे: सवलतीनंतर, GST आधी, प्रत्येक वस्तूच्या सध्याच्या खरेदी किमतीनुसार.', slr_cBefore:'सवलतीपूर्वी', slr_cDisc:'सवलत', slr_cAfter:'सवलतीनंतर', slr_cAvgRate:'सरासरी दर (सवलतीनंतर)', slr_cCost:'खरेदी किंमत', slr_cProfit:'नफा', slr_cTax:'GST', slr_cTotal:'एकूण', slr_cTaxable:'करपात्र मूल्य', slr_cRate:'GST दर', slr_cHour:'तास', slr_cPay:'पेमेंट', slr_cStaff:'कर्मचारी', slr_cShare:'विक्रीचा %', slr_cCoupon:'कूपन', slr_cReason:'कारण', slr_cItems:'वस्तू', slr_cBills:'बिले', slr_cCredit:'उधारी', slr_cDay:'दिवस', slr_cCgst:'CGST', slr_cSgst:'SGST', slr_cMode:'पद्धत', slr_cAmount:'रक्कम', slr_cRetValue:'परतावा', slr_cNet:'परताव्यानंतर निव्वळ', slr_cCat:'वर्ग', slr_cDateTime:'दिनांक व वेळ', slr_cMobile:'मोबाईल', slr_cRefund:'परतावा रक्कम', slr_cStockFirm:'फर्म',
+    acct_accountantExportsDesc:'तुमच्या CA किंवा अकाउंटंटला देण्यासाठीची उत्तम-प्रयत्न निर्यात — एक GSTR-1 JSON (B2C सारांश, GST ऑफलाईन टूल्सना अपेक्षित असलेल्या सर्वसाधारण स्वरूपात) आणि Tally-सुसंगत विक्री व्हाउचर XML. या फक्त सुरुवातीच्या फाईल्स आहेत, थेट अपलोड किंवा इम्पोर्टसाठी हमी दिलेल्या नाहीत — फाईल किंवा इम्पोर्ट करण्यापूर्वी खातेवहीची नावे, पुरवठ्याचे ठिकाण आणि एकूण रक्कम तुमच्या CA कडून तपासून घ्या.', acct_accountantExportsHeading:'अकाउंटंटसाठी तयार निर्यात', acct_accountantExportsTab:'अकाउंटंट निर्यात', acct_addExpenseBtn:'+ खर्च जोडा', acct_addExpenseModalBtn:'खर्च जोडा', acct_allCategoriesOption:'सर्व वर्ग', acct_allMovements:'सर्व व्यवहार', acct_allTimeBtn:'सर्व कालावधी', acct_cancelBtn:'रद्द करा', acct_cashSalesFallback:'रोख विक्री', acct_categoryLabel:'वर्ग', acct_cgstCreditLabel:'CGST क्रेडिट', acct_cogsHeading:'विकलेल्या मालाची किंमत', acct_csvDate:'दिनांक', acct_csvInvoice:'इनव्हॉइस', acct_csvMode:'पद्धत', acct_csvRowPurchases:'खरेदी', acct_csvRowSales:'विक्री', acct_csvType:'प्रकार', acct_customerFallback:'ग्राहक', acct_dayBookDesc:'आत-बाहेर होणारी प्रत्येक पैशांची हालचाल — जमा झालेली विक्री, पुरवठादारांना दिलेले पेमेंट, ग्राहकांकडून उधारी वसुली आणि खर्च. एक दिवस किंवा कालावधी निवडा.', acct_dayBookHeading:'डे बुक / कॅश बुक', acct_dayBookTab:'डे बुक', acct_deleteBtn:'हटवा', acct_deletingExpenseEntry:'खर्च नोंद हटवत आहे', acct_editBtn:'संपादित करा', acct_entriesLabel:'नोंदी', acct_excessItcCarriedForward:'जास्तीचे ITC (पुढे वर्ग केलेले)', acct_expAmountLabel:'रक्कम (₹) *', acct_expCategoryLabel:'वर्ग *', acct_expDateLabel:'दिनांक *', acct_expNotePlaceholder:'उदा. सप्टेंबर महिन्याचे दुकानाचे वीज बिल', acct_expReferenceLabel:'संदर्भ (ऐच्छिक)', acct_expReferencePlaceholder:'उदा. पावती क्र., धनादेश क्र.', acct_expensesTab:'खर्च', acct_generatedCostApproxFootnote:'. मालाची किंमत सध्याच्या किमतीनुसार अंदाजे मोजली आहे.', acct_generatedPrefix:'तयार केले ', acct_grossMarginPrefix:'एकूण मार्जिन: ', acct_grossProfit:'एकूण नफा', acct_grossProfitParenPrefix:'एकूण नफा (', acct_grossSalesExclGst:'एकूण विक्री (GST वगळून)', acct_gstr1CsvBtn:'GSTR-1 CSV', acct_gstr1Desc:'GST दरानुसार विभागलेली विक्री इनव्हॉइसेस — ही माहिती तुम्ही तुमच्या CA ला देऊ शकता किंवा GSTR-1 फाईल करण्यासाठी वापरू शकता. ही आकडेवारी राज्यांतर्गत विक्री (CGST + SGST) गृहीत धरते; इतर राज्यांतील ग्राहकांसाठी हाताने बदल करा. विक्री परतावा येथे वजा केलेला नाही.', acct_gstr1Heading:'GSTR-1 — बाह्य पुरवठा', acct_gstr1JsonBtn:'GSTR-1 JSON (B2C)', acct_gstr3bDesc:'विक्रीवरील आउटपुट कर, खरेदीवरील इनपुट टॅक्स क्रेडिट आणि देय निव्वळ GST यांचा महिन्यासारखा सारांश. विक्री/खरेदी परतावा येथे वजा केलेला नाही — फाईल करण्यापूर्वी तुमच्या CA कडून खात्री करून घ्या.', acct_gstr3bFootnote:'. रिटर्न्स वजा केलेले नाहीत — फाईल करण्यापूर्वी तुमच्या CA कडून खात्री करून घ्या.', acct_gstr3bHeading:'GSTR-3B सारांश', acct_gstr3bPrintHeading:'GSTR-3B सारांश — ', acct_inputTaxCreditOnPurchases:'इनपुट टॅक्स क्रेडिट (खरेदीवरील)', acct_inputTaxCreditPurchasesTd:'इनपुट टॅक्स क्रेडिट (खरेदी)', acct_invoiceWiseDetail:'इनव्हॉइसनिहाय तपशील', acct_invoicesInRange:'कालावधीतील इनव्हॉइसेस', acct_invoicesLabel:'इनव्हॉइसेस', acct_lastMonthBtn:'मागील महिना', acct_lessCostOfReturnedGoods:'वजा: परत केलेल्या मालाची किंमत', acct_lessSalesReturns:'वजा: विक्री परतावा', acct_marginSuffix:'% मार्जिन)', acct_miscellaneousCategory:'विविध', acct_myShopFallback:'माझे दुकान', acct_netCashFlow:'निव्वळ रोख प्रवाह', acct_netCogs:'निव्वळ COGS', acct_netGstPayable:'देय निव्वळ GST', acct_netLoss:'निव्वळ तोटा', acct_netMarginPrefix:'निव्वळ मार्जिन: ', acct_netProfit:'निव्वळ नफा', acct_netRevenue:'निव्वळ महसूल', acct_nextDayBtn:'पुढील दिवस &rarr;', acct_noExpensesRecorded:'या कालावधीसाठी कोणताही खर्च नोंदवलेला नाही.', acct_noGstTaggedPurchases:'या कालावधीत GST नोंदवलेली कोणतीही खरेदी नाही.', acct_noInvoicesInPeriodRow:'या कालावधीत कोणतीही इनव्हॉइस नाहीत', acct_noMoneyMovements:'या कालावधीसाठी कोणतेही पैशांचे व्यवहार नाहीत.', acct_noSalesCollected:'या कालावधीत कोणतीही विक्री जमा झालेली नाही.', acct_noneFallback:'काहीही नाही', acct_noteLabel:'टीप', acct_operatingExpenses:'परिचालन खर्च', acct_outputTaxOnSales:'आउटपुट कर (विक्रीवरील)', acct_outputTaxSalesTd:'आउटपुट कर (विक्री)', acct_periodLabel:'कालावधी', acct_periodNow:'आत्तापर्यंत', acct_periodStart:'सुरुवात', acct_periodToJoiner:' ते ', acct_pnlPrintDocTitleRaw:'नफा आणि तोटा', acct_pnlPrintHeading:'नफा आणि तोटा — ', acct_prevDayBtn:'&larr; मागील दिवस', acct_printPnlBtn:'नफा-तोटा प्रिंट करा', acct_printSummaryBtn:'सारांश प्रिंट करा', acct_profitLossDesc:'महसूल आणि मालाची किंमत GST वगळून मोजली आहे. मालाच्या किमतीसाठी प्रत्येक वस्तूची सध्याची किंमत वापरली जाते — जर किमती वेळोवेळी बदलल्या असतील, तर जुन्या विक्रीची किंमत आजच्या किमतीनुसार अंदाजे मोजली जाते.', acct_profitLossTab:'नफा आणि तोटा', acct_purchasesByRateInputTax:'दरानुसार खरेदी (इनपुट टॅक्स)', acct_rateWiseSummary:'दरनिहाय सारांश', acct_revenueHeading:'महसूल', acct_salesByRate:'दरानुसार विक्री', acct_salesCollectedByMode:'पद्धतीनुसार जमा झालेली विक्री', acct_sgstCreditLabel:'SGST क्रेडिट', acct_stateTipPrefix:'टीप: तुमच्या दुकानाचे ', acct_stateTipSuffix:' सेटिंग्जमध्ये सेट करा, जेणेकरून GSTR-1 निर्यातीत "Place of Supply" बरोबर भरले जाईल.', acct_stateWordBold:'राज्य', acct_tallyLedgerOutputCgstAt:'आउटपुट CGST @ ', acct_tallyLedgerOutputSgstAt:'आउटपुट SGST @ ', acct_tallyLedgerSalesAt:'विक्री @ ', acct_tallySalesVouchersBtn:'Tally विक्री व्हाउचर्स (XML)', acct_taxRateSummaryDesc:'जलद ताळमेळीसाठी विक्री आणि खरेदी GST दरानुसार गटबद्ध केली आहे. ज्या इनव्हॉइसमध्ये GST % नोंदवले आहे तेवढीच खरेदीवरील GST आकडेवारी येथे दिसते.', acct_taxRateSummaryHeading:'कर दरनिहाय सारांश', acct_taxRateSummaryTab:'कर दर सारांश', acct_taxableValueLabel:'करपात्र मूल्य', acct_thisMonthBtn:'या महिन्यात', acct_thisQuarterBtn:'या तिमाहीत', acct_totalCgstLabel:'एकूण CGST', acct_totalExpensesLabel:'एकूण खर्च', acct_totalInputTaxCredit:'एकूण इनपुट टॅक्स क्रेडिट', acct_totalItc:'एकूण ITC', acct_totalOperatingExpenses:'एकूण परिचालन खर्च', acct_totalOutputTax:'एकूण आउटपुट कर', acct_totalPaid:'एकूण भरलेले', acct_totalReceived:'एकूण प्राप्त', acct_totalSalesValue:'एकूण विक्री मूल्य', acct_totalSgstLabel:'एकूण SGST', acct_typeSale:'विक्री', alter_addJobBtn:'जॉब जोडा', alter_chargesLabel:'शुल्क (₹)', alter_customerNameLabel:'ग्राहकाचे नाव *', alter_deleteJobConfirmBody:'हा अल्टरेशन जॉब रेकॉर्ड हटवायचा? ही क्रिया पूर्ववत करता येणार नाही.', alter_expectedPickupDateLabel:'अपेक्षित पिकअप तारीख', alter_filterAll:'सर्व', alter_filterDelivered:'डिलिव्हर झाले', alter_filterPendingOnly:'फक्त प्रलंबित', alter_filterPendingReady:'प्रलंबित &amp; तयार', alter_itemLabel:'वस्तू (उदा. ब्लू कुर्ता, साडी फॉल)', alter_markDeliveredBtn:'डिलिव्हर झाले असे चिन्हांकित करा', alter_markReadyBtn:'तयार म्हणून चिन्हांकित करा', alter_newJobBtn:'+ नवीन अल्टरेशन जॉब', alter_noJobsEmpty:'इथे कोणतेही अल्टरेशन जॉब नाहीत.', alter_notesLabel:'टीप', alter_pendingTag:'प्रलंबित', alter_readyForPickup:'पिकअपसाठी तयार', alter_receivedDateLabel:'प्राप्त तारीख', alter_showFilterLabel:'दाखवा', alter_statusLabel:'स्थिती', alter_workNeededLabel:'आवश्यक काम (उदा. कंबर आत घेणे, हेम लांबी)', bill_addNoteLink:'+ टीप', bill_automaticDiscount:'स्वयंचलित सूट', bill_billsToday:'आजची बिले', bill_bookingsHint:'ग्राहक नंतर घेऊन जाणार असलेल्या वस्तूंसाठी आगाऊ रक्कम घ्या; ती आगाऊ रक्कम पिकअपच्या वेळी वापरता येणारे स्टोअर क्रेडिट बनते.', bill_cartEmptyHint:'कार्ट रिकामी आहे. जोडण्यासाठी डावीकडील उत्पादनावर क्लिक करा.', bill_cashCollectedToday:'आज जमा झालेली रोकड', bill_couponPlaceholder:'उदा. FESTIVE10', bill_decreaseQty:'प्रमाण कमी करा', bill_deliveryAddress:'डिलिव्हरी पत्ता', bill_deliveryChargePlaceholder:'डिलिव्हरी शुल्क (₹)', bill_deliveryLabel:'डिलिव्हरी', bill_discard:'काढून टाका', bill_grandTotal:'एकूण रक्कम', bill_gst:'GST', bill_increaseQty:'प्रमाण वाढवा', bill_invoicePhonePlaceholder:'इनव्हॉइस नंबर किंवा फोन नंबर', bill_itemDiscounts:'वस्तूंवरील सूट', bill_labelHeldBillPrompt:'या थांबवलेल्या बिलाला लेबल द्या (ऐच्छिक):', bill_newAdvanceBooking:'+ नवीन आगाऊ बुकिंग', bill_noMatchingProducts:'जुळणारी उत्पादने नाहीत. इन्व्हेंटरी टॅबमधून उत्पादने जोडा.', bill_noteExamplePlaceholder:'उदा. लांबी बदल, गिफ्ट रॅप', bill_notePrefix:'टीप: ', bill_outOfStockParen:'(स्टॉक संपला)', bill_packagingLabel:'पॅकिंग', bill_quotationsHint:'अनिश्चित ग्राहकांसाठी अंदाजपत्रके — पुन्हा सुरू करून चेकआउट होईपर्यंत कोणताही स्टॉक किंवा इनव्हॉइस तयार होत नाही.', bill_resume:'पुन्हा सुरू करा', bill_returnLookupHint:'परत किंवा बदली करण्यासाठी इनव्हॉइस नंबर किंवा ग्राहकाच्या फोन नंबरने जुने बिल शोधा.', bill_returnWithoutBillBtn:'बिलाशिवाय परत', bill_returnWithoutBillTooltip:'मूळ इनव्हॉइसशिवाय परत/बदली करा (मालकाची मंजुरी आवश्यक)', bill_roundOff:'राउंड ऑफ', bill_saleTag:'सेल', bill_salesToday:'आजची विक्री', bill_scannedPrefix:'स्कॅन केले: ', bill_subtotal:'उपएकूण', bill_walkIn:'वॉक-इन', bill_walkInCustomerOption:'वॉक-इन ग्राहक', btn_saveChanges:'बदल जतन करा', cust_addCustomerBtn:'+ ग्राहक जोडा', cust_anniversaryLabel:'लग्नवाढदिवस (ऐच्छिक)', cust_birthdayLabel:'वाढदिवस (ऐच्छिक)', cust_cardOption:'कार्ड', cust_cashOption:'रोख', cust_creditHistoryTitle:'उधारी इतिहास', cust_currentBalanceDue:'सध्याची देय शिल्लक', cust_daysAgoSuffix:' दिवसांपूर्वी', cust_exportLapsedListBtn:'निष्क्रिय यादी निर्यात करा (CSV)', cust_lapsedDaysLabel:'"निष्क्रिय" समजण्यासाठी दिवस', cust_ledgerBtn:'खातेवही', cust_loyaltyPointsHistoryTitle:'लॉयल्टी पॉइंट्स इतिहास', cust_loyaltyPointsLabel:'लॉयल्टी पॉइंट्स', cust_newCustomersNote:'(शेवटच्या ३० दिवसांतील पहिली खरेदी)', cust_noCustomersPastThreshold:'या मर्यादेपेक्षा जास्त काळ निष्क्रिय ग्राहक नाहीत — छान!', cust_noCustomersYet:'अजून कोणतेही ग्राहक नाहीत.', cust_noNewCustomers30d:'शेवटच्या ३० दिवसांत कोणतेही नवीन ग्राहक नाहीत.', cust_noPurchaseHistoryYet:'अजून कोणताही खरेदी इतिहास नाही.', cust_oneDayAgo:'१ दिवसापूर्वी', cust_pts:'पॉइंट्स', cust_recordBtn:'नोंदवा', cust_recordPaymentLabel:'पेमेंट नोंदवा (₹)', cust_searchLabel:'ग्राहक शोधा', cust_searchPlaceholder:'नाव किंवा फोन', cust_storeCreditAvailable:'उपलब्ध स्टोअर क्रेडिट', cust_upiOption:'UPI', cust_winBack:'पुन्हा जोडा', dash_openVendorLedgerTooltip:'पुरवठादार खातेवही उघडा', firm_deactivateBtn:'निष्क्रिय करा', firm_duplicatePrefixError:'दुसऱ्या फर्मने आधीच हा इनव्हॉइस प्रीफिक्स वापरला आहे — बिलांची टक्कर होऊ नये म्हणून वेगळा प्रीफिक्स निवडा.', firm_gstinInlineLabel:'GSTIN: ', firm_inactiveTag:'निष्क्रिय', firm_invoicePrefixInline:'इनव्हॉइस प्रीफिक्स: ', firm_invoiceSeriesHint:'प्रत्येक फर्मची स्वतःची इनव्हॉइस मालिका असते जेणेकरून वेगवेगळ्या फर्म्सची बिले एकमेकांशी टक्कर घेणार नाहीत — प्रत्येकासाठी वेगळा प्रीफिक्स वापरा.', firm_multiFirmExplainer:'या इन्स्टॉलमधून एकापेक्षा जास्त व्यवसाय चालवत आहात — उदा. रिटेल शॉप आणि होलसेल शॉप? प्रत्येकाला इथे एक फर्म म्हणून जोडा. दोन किंवा अधिक फर्म्स झाल्यावर, साइडबारमध्ये "कार्यरत फर्म" स्विचर दिसेल आणि प्रत्येक फर्मला स्वतःची पूर्णपणे वेगळी उत्पादने, ग्राहक, पुरवठादार, खरेदी आणि इनव्हॉइस क्रमांक मिळतील — त्यांच्यामध्ये काहीही शेअर केले जाणार नाही. इन्व्हेंटरी &amp; स्टॉक अंतर्गत एक नवीन <strong>स्टॉक ट्रान्सफर</strong> टॅब दिसेल, ज्याद्वारे एका फर्मच्या कॅटलॉगमधून दुसऱ्या फर्मच्या कॅटलॉगमध्ये माल हलवता येईल, आणि डॅशबोर्ड, विक्री, कल आणि हिशोब स्क्रीन्स एकूण अहवालासाठी सर्व फर्म्सचे एकत्रित दृश्य दाखवू शकतील. फक्त एकच फर्म असल्यास, इथे काहीही बदलल्याने अ‍ॅप कसे काम करते यावर परिणाम होणार नाही.', firm_nameLabel:'फर्मचे नाव *', firm_namePlaceholder:'उदा. रिटेल शॉप, होलसेल शॉप', firm_nameRequiredError:'फर्मचे नाव आवश्यक आहे', firm_nextInlineSep:' · पुढील: ', firm_noFirmsEmpty:'अजून कोणतीही फर्म नाही — तुम्ही सध्या एकच दुकान चालवत आहात, जो डिफॉल्ट पर्याय आहे.', firm_reactivateBtn:'पुन्हा सक्रिय करा', firm_workingFirmTag:'कार्यरत फर्म', inv_addItemBtn:'+ वस्तू जोडा', inv_addProductBtn:'+ उत्पादन जोडा', inv_adjustmentsLogBtn:'समायोजन नोंद', inv_allBrandsOption:'सर्व ब्रँड्स', inv_allCategoriesOption:'सर्व वर्ग', inv_anyColorOption:'कोणताही रंग', inv_anySizeOption:'कोणताही आकार', inv_applyAllVariantsBtn:'सर्व व्हेरिएंट्सना लागू करा', inv_applyCategoryBtn:'वर्गाला लागू करा', inv_barcodeLabelsPageTitle:'बारकोड लेबल्स', inv_barcodeModalHint:'प्रत्येक व्हेरिएंटला स्वतःचा बारकोड मिळतो (त्याच्या SKU वरून). प्रत्येक लेबलच्या किती प्रती छापायच्या ते ठरवा, नंतर लेबल शीट प्रिंट करा. कोणताही USB/ब्लूटूथ बारकोड स्कॅनर नंतर हे बिलिंगमध्ये स्कॅन करू शकतो.', inv_brandLabel:'ब्रँड', inv_bulkDiscountSaleBtn:'बल्क सूट / सेल', inv_bulkToolsHint:'एकाच वेळी अनेक उत्पादने अद्ययावत करा, किंवा CSV द्वारे संपूर्ण कॅटलॉग आयात/निर्यात करा.', inv_clearAllFiltersBtn:'सर्व फिल्टर्स रिकामे करा',
+  cap_showingFirst:'{1} पैकी पहिल्या {0} ओळी दाखवल्या — कमी कालावधी निवडा किंवा सर्व पाहण्यासाठी CSV एक्सपोर्ट वापरा.',
+  cap_useSearch:'कोणालाही शोधण्यासाठी सर्च बॉक्स वापरा.',
+  mir_title:'बॅकअपची दुसरी कॉपी (पेन ड्राइव्ह / क्लाउड फोल्डर)',
+  mir_hint:'या संगणकाची डिस्क बिघडल्यास फक्त त्यावरचे बॅकअपही जातात. पेन ड्राइव्ह किंवा Google Drive / OneDrive फोल्डर निवडा: रोजचा बॅकअप व वर्षाचे आर्काइव्ह तिथेही कॉपी होतात.',
+  mir_choose:'फोल्डर निवडा…',
+  mir_copyNow:'आता कॉपी करा',
+  mir_clear:'कॉपी थांबवा',
+  mir_notSet:'निवडलेले नाही — बॅकअप फक्त या संगणकावर आहेत.',
+  mir_folder:'दुसऱ्या कॉपीचे फोल्डर',
+  mir_lastOk:'शेवटची कॉपी',
+  mir_failed:'दुसऱ्या फोल्डरमध्ये शेवटची कॉपी अयशस्वी. पेन ड्राइव्ह जोडलेला आहे का?',
+  mir_fix:'आता तपासा',
+  mir_saved:'दुसरी कॉपी साठवली ({0} फाईल).',
+  mir_nudge:'बॅकअप फक्त या संगणकावर आहेत. दुसऱ्या कॉपीसाठी पेन ड्राइव्ह किंवा क्लाउड फोल्डर निवडा.',
+  mir_setNow:'आता निवडा',
+  mir_later:'नंतर',
+  fy_stepMirror:'दुसरी कॉपी साठवत आहे…',
+  fy_archSearchBtn:'आर्काइव्ह वर्षांत शोधा',
+  fy_archNoHit:'कोणत्याही आर्काइव्ह वर्षातही सापडले नाही.',
+  fy_archHitHint:'आर्काइव्हमध्ये सापडले. परत आणल्यावर रिटर्न/एक्सचेंज करता येईल.',
+  fy_archUse:'परत आणा व उघडा',
+  fy_nudge:'चालू डेटात {0} बिले आहेत. सॉफ्टवेअर वेगवान ठेवण्यासाठी संपलेले आर्थिक वर्ष बंद करा.',
+  fy_nudgeBtn:'वर्ष बंद करा…',
+  fy_cardTitle:'आर्थिक वर्ष बंद करा',
+  fy_cardHint:'सॉफ्टवेअर वर्षानुवर्षे वेगवान ठेवते. संपलेल्या वर्षाची जुनी बिले तपासलेल्या आर्काइव्ह फाईलमध्ये साठवून रोजच्या वापरातून काढली जातात; ग्राहकांची उधारी, स्टोअर क्रेडिट, पॉइंट्स आणि स्टॉक पुढे येतो.',
+  fy_pickYear:'आर्थिक वर्ष',
+  fy_closeYearBtn:'हे वर्ष बंद करा…',
+  fy_archivesBtn:'आर्काइव्ह वर्षे',
+  fy_status:'चालू डेटात {0} बिले आहेत (सर्वात जुने {1}).',
+  fy_statusReady:'बंद करण्यास तयार वर्षे: {0}.',
+  fy_closeTitle:'आर्थिक वर्ष {0} पर्यंतचे सर्व बंद करा',
+  fy_yearsIncluded:'समाविष्ट वर्षे (जुनी पूर्ण झालेली बिले एकत्र आर्काइव्ह होतात)',
+  fy_noMirror:'दुसऱ्या कॉपीसाठी फोल्डर निवडलेले नाही. आर्काइव्ह पेन ड्राइव्ह/क्लाउड फोल्डरमध्येही जावे म्हणून सेटिंग्ज → बॅकअप मध्ये निवडा.',
+  fy_mirrorDone:'दुसरी कॉपी तुमच्या बॅकअप फोल्डरमध्ये साठवली.',
+  fy_closeExplain:'आधी संपूर्ण बॅकअप घेतला जाईल, या वर्षाची आर्काइव्ह फाईल लिहून परत वाचून तपासली जाईल, आणि मगच जुने रेकॉर्ड रोजच्या वापरातून काढले जातील. आर्काइव्ह कधीही उघडता किंवा परत आणता येते.',
+  fy_willArchive:'आर्काइव्ह होणार',
+  fy_bills:'बिले',
+  fy_returns:'रिटर्न',
+  fy_expenses:'खर्च',
+  fy_stockLogs:'स्टॉक नोंदी',
+  fy_yearSales:'आर्काइव्ह बिलांची विक्री',
+  fy_keptUnpaid:'ग्राहकाकडे उधारी असल्याने ठेवलेली बिले',
+  fy_keptRecent:'या वर्षानंतरची किंवा रिटर्न कालावधीतील म्हणून ठेवलेली बिले',
+  fy_keptExchange:'एक्सचेंज बाकी असल्याने ठेवलेली बिले',
+  fy_carried:'जसेच्या तसे पुढे',
+  fy_dues:'ग्राहक उधारी',
+  fy_storeCredit:'स्टोअर क्रेडिट',
+  fy_points:'पॉइंट्स',
+  fy_stockQty:'स्टॉक नग',
+  fy_stockValue:'स्टॉक किंमत (खरेदी)',
+  fy_closeSafety:'तपासणी पास होण्यापूर्वी काही अडचण आली तर काहीही काढले जात नाही. आर्काइव्ह फाईल सुरक्षित ठेवा: Documents\\Manokshmi ClothBill Backups फोल्डर पेन ड्राइव्ह किंवा क्लाउडमध्ये कॉपी करा.',
+  fy_typeClose:'खात्रीसाठी CLOSE टाइप करा',
+  fy_typeCloseErr:'पुढे जाण्यासाठी CLOSE शब्द टाइप करा',
+  fy_closeBtn:'वर्ष बंद करा व आर्काइव्ह करा',
+  fy_closeWin:'बंद करा',
+  fy_stepBackup:'संपूर्ण बॅकअप घेत आहे…',
+  fy_stepArchive:'आर्काइव्ह फाईल लिहित आहे…',
+  fy_stepVerify:'आर्काइव्ह फाईल तपासत आहे…',
+  fy_stepRemove:'जुने रेकॉर्ड काढत आहे…',
+  fy_verifyFailed:'आर्काइव्ह फाईल तपासणीत अयशस्वी झाली.',
+  fy_failedSafe:'काहीही काढले गेले नाही. तुमचा डेटा जसा होता तसाच आहे.',
+  fy_needDesktop:'वर्ष बंद करणे फक्त डेस्कटॉप अ‍ॅपमध्ये चालते (आर्काइव्ह फाईल या संगणकावर साठवावी लागते).',
+  fy_nothing:'या वर्षासाठी अजून आर्काइव्ह करण्यासारखे काही नाही.',
+  fy_done:'वर्ष बंद करून आर्काइव्ह केले.',
+  fy_archivesTitle:'आर्काइव्ह आर्थिक वर्षे',
+  fy_colYear:'वर्ष',
+  fy_colClosed:'बंद केले',
+  fy_colBills:'बिले',
+  fy_colSales:'विक्री',
+  fy_incomplete:'अपूर्ण',
+  fy_open:'उघडा',
+  fy_restore:'परत आणा',
+  fy_noArchives:'अजून कोणतेही वर्ष बंद केलेले नाही.',
+  fy_restoreConfirm:'या वर्षाचे रेकॉर्ड रोजच्या वापरात परत आणायचे? (आर्काइव्ह फाईल सुरक्षित राहते.)',
+  fy_restored:'आर्काइव्ह परत आणले.',
+  fy_fileMissing:'Documents\\Manokshmi ClothBill Backups मध्ये आर्काइव्ह फाईल सापडली नाही.',
+  fy_archiveOf:'आर्काइव्ह FY {0}',
+  fy_carriedAtClose:'बंद करताना',
+  fy_byMonth:'महिनावार',
+  fy_month:'महिना',
+  fy_findBill:'जुने बिल शोधा',
+  fy_back:'मागे',
+  clk_warn:'सावधान: या संगणकाची तारीख/वेळ ({0}) शेवटच्या बिलापेक्षा ({1}) मागची आहे. आताच Windows ची तारीख व वेळ दुरुस्त करा, नाहीतर नवीन बिले व रिपोर्ट चुकीच्या तारखेचे होतील.', bd_title:'बिल डिझाइन', bd_hint:'छापील बिल कसे दिसावे ते निवडा. खालील प्रिव्ह्यूमध्ये तुमच्या दुकानाचे नाव दिसते.', bd_classic:'क्लासिक बॉक्स', bd_modern:'आधुनिक स्वच्छ', bd_minimal:'मिनिमल रेषा', bd_elegant:'एलिगंट सेरिफ', bd_bold:'ठळक रंग ब्लॉक्स', bd_receipt:'रिसीट रोल', bd_accent:'बिलचा रंग', bd_accentReset:'डिझाइनचा रंग वापरा', bd_prevFmt:'प्रिव्ह्यू आकार', bd_prevA4:'A4 पान', bd_prev80:'रोल ८० मिमी', bd_prev58:'रोल ५८ मिमी', thm_title:'रंगसंगती', thm_hint:'तुमच्या दुकानाला शोभेल असा रंग निवडा. मेनू, बटणे व टाइल्सचा रंग बदलतो.', thm_saved:'रंगसंगती बदलली', fsz_label:'बिल फूटर मजकुराचा आकार', fsz_small:'लहान', fsz_normal:'सामान्य', fsz_large:'मोठा', fsz_xl:'खूप मोठा', bat_title:'हा माल कोणत्या बॅचचा आहे?', bat_hint:'प्रत्यक्ष देत असलेली बॅच निवडा. नंबर दाबा किंवा क्लिक करा.', bat_old:'जुना माल', bat_pcs:'नग', bat_cost:'खरेदी', bat_batches:'बॅचेस', bat_batch:'बॅच', bat_added:'जमा', inc_title:'स्टाफ विक्री इन्सेंटिव्ह', inc_hint:'स्टाफने विकलेल्या मालाच्या काही टक्के त्याला मिळतात. रिटर्न आल्यास त्या दिवशी ते बिल विकणाऱ्या स्टाफच्या इन्सेंटिव्हमधून वजा होतात.', inc_enable:'स्टाफ इन्सेंटिव्ह चालू करा', inc_defPct:'डिफॉल्ट इन्सेंटिव्ह % (महसुलाचा)', inc_ovTitle:'विशिष्ट स्टाफसाठी वेगळा % (रिकामे = डिफॉल्ट)', inc_save:'इन्सेंटिव्ह सेटिंग्ज सेव्ह करा', inc_report:'स्टाफ इन्सेंटिव्ह रिपोर्ट', inc_saved:'इन्सेंटिव्ह सेटिंग्ज सेव्ह झाल्या', inc_addedBy:'ग्राहक जोडणारा:', inc_earns:'{0}% मिळतो', inc_date:'तारीख', inc_cust:'जोडलेले ग्राहक (एकूण)', inc_bills:'आजची बिले', inc_rev:'त्यांच्या ग्राहकांचा महसूल', inc_pct:'इन्सेंटिव्ह %', inc_amt:'इन्सेंटिव्ह रक्कम', inc_share:'दिवसाच्या महसुलातील वाटा', inc_dayRev:'दिवसाचा एकूण महसूल', inc_noCreator:'यादीतील स्टाफशी न जोडलेली निव्वळ विक्री (मालक / काढलेला स्टाफ)', inc_off:'सेटिंग्जमध्ये स्टाफ इन्सेंटिव्ह बंद आहे.', inc_none:'अजून स्टाफ जोडलेला नाही.', inc_chgTitle:'विक्री करणारा (स्टाफ)', inc_chgBtn:'बदला', inc_chgDone:'स्टाफ बदलला व नोंदवला', inc_chgHist:'स्टाफ बदलाचा इतिहास', inc_chgFrom:'कडून', inc_chgTo:'कडे', inc_chgBy:'बदल करणारा', inc_keyHint:'F3 = स्टाफ निवडा · 0 मालक, 1-9 स्टाफ · Enter = पूर्ण', inc_pickLabel:'विक्री कोणी केली (स्टाफ)', inc_pickNone:'— स्टाफ निवडा —', inc_pickNeed:'ही विक्री कोणत्या स्टाफने केली ते निवडा', inc_billLine:'या बिलावरील इन्सेंटिव्ह: {1} ({0}%)', inc_sold:'विकलेला माल', inc_retCut:'रिटर्न (वजा)', inc_net:'निव्वळ विक्री', inc_retNote:'इन्सेंटिव्ह = निव्वळ विक्रीचा %. रिटर्न ज्या दिवशी येतो त्या दिवशीच्या इन्सेंटिव्हमधून, ते बिल विकणाऱ्या स्टाफकडून वजा होतो; दिवसाचा आकडा उणे होऊ शकतो.', inc_total:'एकूण इन्सेंटिव्ह', set_capsTitle:'ग्राहकांची नावे', set_capsLabel:'ग्राहकांची नावे नेहमी कॅपिटल अक्षरांत सेव्ह करा', set_capsConvert:'जुनी ग्राहक नावे कॅपिटलमध्ये बदला', set_capsDone:'{0} ग्राहकांची नावे बदलली', bcs_available:'उपलब्ध स्टोअर क्रेडिट:', bcs_use:'या बिलावर स्टोअर क्रेडिट वापरा', bcs_willUse:'{0} पेमेंटवेळी वजा होईल', bcs_tag:'क्रेडिट', bcs_udhari:'बाकी उधारी:', offer_title:'ऑफर्स (X घ्या Y मोफत)', offer_hint:'१ घ्या १ मोफत किंवा २ घ्या १ मोफत असे आपोआप लागणारे ऑफर्स. बिलिंग स्क्रीन मोफत नग आपोआप देते आणि बिलावर दिसतात.', offer_addBtn:'+ ऑफर जोडा', offer_none:'अजून ऑफर नाही.', offer_colOffer:'ऑफर', offer_colApplies:'कशावर लागू', offer_colDates:'मुदत', offer_buy:'घ्या', offer_get:'मिळवा', offer_free:'मोफत', offer_newTitle:'नवीन ऑफर', offer_editTitle:'ऑफर बदला', offer_buyLabel:'ग्राहक घेतो (नग)', offer_getLabel:'मोफत मिळतात (नग)', offer_example:'१ घ्या १ मोफत = १ आणि १.   २ घ्या १ मोफत = २ आणि १.', offer_nameLabel:'ऑफरचे नाव (ऐच्छिक)', offer_namePh:'उदा. दिवाळी २ घ्या १ मोफत', offer_appliesLabel:'कशावर लागू', offer_scopeAll:'संपूर्ण दुकान (सर्व वस्तू)', offer_scopeCat:'वर्ग', offer_scopeProd:'एक वस्तू', offer_prodPh:'वस्तूचे नाव लिहायला सुरू करा', offer_fromLabel:'सुरू होण्याची तारीख (ऐच्छिक)', offer_toLabel:'संपण्याची तारीख (ऐच्छिक)', offer_rule:'(घ्या + मोफत) जुळणाऱ्या नगांच्या प्रत्येक गटात सर्वात स्वस्त नग मोफत ठरतात. बिलिंग स्क्रीनवर बिलर एका बिलासाठी ऑफर बंद करू शकतो.', offer_needQty:'घ्यायचे आणि मोफत नग भरा (१ किंवा जास्त).', offer_badDates:'शेवटची तारीख सुरुवातीच्या आधीची आहे.', offer_pickCat:'वर्ग निवडा.', offer_pickProd:'यादीतून वस्तू निवडा.', offer_saved:'ऑफर सेव्ह झाली.', offer_deleted:'ऑफर डिलीट झाली.', offer_applyToggle:'ऑफर्स लागू करा (X घ्या Y मोफत)', offer_totalsLine:'ऑफर सूट', offer_label:'ऑफर', lb_openWith:'लेबल विंडो या प्रकाराने उघडा', lb_openLast:'शेवटी वापरलेला', lb_saveDef:'माझा डीफॉल्ट म्हणून सेव्ह करा', lb_useDef:'माझ्या डीफॉल्टवर परत जा', lb_defSaved:'सेव्ह झाले. हा आता तुमचा डीफॉल्ट आहे.', lb_noDef:'या टॅग प्रकारासाठी अजून डीफॉल्ट सेव्ह केलेला नाही.', lb_defStatusYes:'या टॅग प्रकारासाठी तुमचा डीफॉल्ट सेव्ह आहे (साइज, लेआउट, प्रिंटर, फील्ड). विंडो नेहमी त्यानेच उघडते.', lb_defStatusNo:'या टॅग प्रकारासाठी अजून डीफॉल्ट सेव्ह नाही. खाली साइज, लेआउट आणि प्रिंटर ठरवा, मग "माझा डीफॉल्ट म्हणून सेव्ह करा" दाबा.', bill_autoDiscToggle:'स्वयंचलित सूट लागू करा', bill_autoDiscOff:'या बिलासाठी बंद', print_totalQty:'एकूण नग (सर्व वस्तू)', print_totalItemsWord:'वस्तू', print_netRateNote:'दर सवलतीनंतरचा दाखवला आहे', slr_btn:'विक्री अहवाल', slr_lessWord:'वजा: ', slr_title:'सविस्तर विक्री अहवाल', slr_thisFY:'या आर्थिक वर्षात', slr_closeBtn:'बंद करा', slr_print:'प्रिंट', slr_csv:'CSV डाउनलोड करा', slr_noData:'या कालावधीत विक्री नाही.', slr_period:'कालावधी', slr_generated:'तयार केले', slr_uncat:'वर्ग नसलेले', slr_total:'एकूण', slr_note:'रद्द केलेली बिले "रद्द बिले" यादी सोडून कोणत्याही आकडेवारीत धरलेली नाहीत. ग्राहक परतावा तो ज्या दिवशी झाला त्याच दिवशी धरला आहे.', slr_secSummary:'सारांश', slr_secPay:'पेमेंट पद्धतीनुसार जमा रक्कम', slr_secDay:'दिवसनिहाय विक्री', slr_secHour:'दिवसातील तासानुसार विक्री', slr_secItem:'वस्तूनिहाय विक्री', slr_secCat:'वर्गनिहाय विक्री', slr_secStaff:'कर्मचारीनिहाय विक्री', slr_secCust:'ग्राहकनिहाय विक्री', slr_secGst:'GST सारांश (दरनिहाय)', slr_secDisc:'सवलत अहवाल', slr_secRet:'ग्राहक परतावा', slr_secCanc:'रद्द केलेली बिले', slr_secBills:'बिलनिहाय यादी', slr_grossSales:'सवलतीपूर्वी एकूण', slr_itemDisc:'वस्तूंवरील सूट', slr_billDisc:'बिलावरील सूट (टियर / कूपन / एकूण)', slr_afterDisc:'सवलतीनंतर एकूण', slr_charges:'पॅकिंग + डिलिव्हरी शुल्क', slr_grand:'एकूण बिल रक्कम', slr_retLess:'वजा: ग्राहक परतावा', slr_netSales:'परताव्यानंतर निव्वळ विक्री', slr_cashRefunded:'ग्राहकांना परत दिलेली रक्कम', slr_qtySold:'विकलेले एकूण नग', slr_distinct:'विकलेल्या वेगवेगळ्या वस्तू', slr_avgQty:'प्रति बिल सरासरी नग', slr_credGiven:'दिलेली उधारी', slr_credRecv:'उधारीची वसुली', slr_pointsUsed:'वापरलेले लॉयल्टी पॉइंट्स (किंमत)', slr_cancelled:'रद्द केलेली बिले', slr_cost:'विकलेल्या मालाची किंमत (सध्याच्या खरेदी किमतीनुसार)', slr_profit:'अंदाजे एकूण नफा', slr_profitNote:'नफा हा अंदाज आहे: सवलतीनंतर, GST आधी, प्रत्येक वस्तूच्या सध्याच्या खरेदी किमतीनुसार.', slr_cBefore:'सवलतीपूर्वी', slr_cDisc:'सवलत', slr_cAfter:'सवलतीनंतर', slr_cAvgRate:'सरासरी दर (सवलतीनंतर)', slr_cCost:'खरेदी किंमत', slr_cProfit:'नफा', slr_cTax:'GST', slr_cTotal:'एकूण', slr_cTaxable:'करपात्र मूल्य', slr_cRate:'GST दर', slr_cHour:'तास', slr_cPay:'पेमेंट', slr_cStaff:'कर्मचारी', slr_cShare:'विक्रीचा %', slr_cCoupon:'कूपन', slr_cReason:'कारण', slr_cItems:'वस्तू', slr_cBills:'बिले', slr_cCredit:'उधारी', slr_cDay:'दिवस', slr_cCgst:'CGST', slr_cSgst:'SGST', slr_cMode:'पद्धत', slr_cAmount:'रक्कम', slr_cRetValue:'परतावा', slr_cNet:'परताव्यानंतर निव्वळ', slr_cCat:'वर्ग', slr_cDateTime:'दिनांक व वेळ', slr_cMobile:'मोबाईल', slr_cRefund:'परतावा रक्कम', slr_cStockFirm:'फर्म',
     sales_searchPH:'बिल शोधा: बिल क्र., ग्राहक, मोबाईल, वस्तू किंवा रक्कम', sales_searchAllDates:'सर्व तारखांमध्ये शोधत आहे (तारीख निवड वगळली). परत जाण्यासाठी बॉक्स रिकामा करा.', sales_noSearchMatch:'तुमच्या शोधाशी जुळणारे बिल नाही.',
     sales_inclCreditReceived:'त्यात उधारी वसुली:', sales_totalCollected:'एकूण वसुली',
     eb_itemsBtn:'वस्तू, नग किंवा सवलत बदला', eb_itemsHint:'हे बिल बिलिंगमध्ये उघडते. पूर्ण केल्यावर जुने बिल रद्द होते (स्टॉक, उधारी आणि पॉइंट परत येतात) आणि नवे बिल बनते. पेमेंट पुन्हा भरावे लागते.', eb_itemsConfirm:'वस्तू, नग किंवा सवलत बदलण्यासाठी हे बिल बिलिंगमध्ये उघडायचे? सेव्ह केल्यावर {0} रद्द होईल आणि नवीन इनव्हॉइस क्रमांकाचे नवे बिल बनेल.', eb_itemsLoaded:'बिल लोड झाले. हवे ते बदला, मग Confirm & Generate Bill दाबा.', eb_banner:'{0} मध्ये बदल: सेव्ह केल्यावर {0} रद्द होईल आणि नवे बिल बनेल.', eb_cancelReason:'बदल केला — नव्या बिलाने बदलले', eb_replacedTag:'बदललेले बिल — यांच्या जागी ', eb_notEnoughStock:'नव्या नगासाठी स्टॉक पुरेसा नाही.',
@@ -3890,7 +4120,7 @@ const SETTINGS_GROUPS = [
   ['messages','set_g_messages','whatsapp',['#set_waMode','#set_bday_tpl','#set_winback_tpl','#set_credit_tpl']],
   ['purchase','set_g_purchase','requirements',['#set_purchase_threshold','#addExpenseCatBtn']],
   ['staff','set_g_staff','guard',['#addStaffBtn']],
-  ['backup','set_g_backup','download',['#exportDataBtn']]
+  ['backup','set_g_backup','download',['#exportDataBtn','#set_fyCard','#set_mirrorCard']]
 ];
 function openSettingsGroup(key){
   const el = document.getElementById('view-settings'); if(!el) return;
@@ -4259,6 +4489,7 @@ function renderSettings(){
       <input type="file" id="restoreFileInput" accept="application/json,.json" style="display:none;">
       <p class="muted" style="font-size:11px;margin-top:6px;">${t('settings_backupIncludesHint')}</p>
     </div>
+    ${isOwner() ? mirrorCardHTML() + fyCardHTML() : ''}
     ${typeof renderStaffManagement==='function' && isOwner() ? renderStaffManagement() : ''}
     <div class="card" style="margin-top:14px;">
       <div class="row" style="align-items:center;gap:12px;flex-wrap:wrap;">
@@ -4269,6 +4500,7 @@ function renderSettings(){
     </div>
   `;
   organizeSettings(el);
+  if(isOwner()){ wireFyCard(); wireMirrorCard(); }
   if(typeof wireStaffManagement==='function' && isOwner()) wireStaffManagement();
   renderFirmsList();
   document.getElementById('addFirmBtn').addEventListener('click', ()=>openFirmModal());
@@ -8390,7 +8622,9 @@ async function showDeadStockReport(){
   const all = [];
   products.forEach(p=>{ (p.variants||[]).forEach((v,i)=>{
     if(Number(v.stock||0)<=0) return;
-    const k = p.id+'-'+i, la = lastAdded[k]||null, ls = lastSold[k]||null;
+    const k = p.id+'-'+i, la = lastAdded[k]||null;
+    let ls = lastSold[k]||null;
+    if(v.lastSoldAt && (!ls || new Date(v.lastSoldAt) > new Date(ls))) ls = v.lastSoldAt;      // sales that were archived at year close
     all.push({name:p.name, label:[v.size,v.color].filter(Boolean).join('/'), stock:Number(v.stock), value:Number(v.costPrice||0)*Number(v.stock),
       added:la, age:stkDaysSince(la), sold:ls, since:stkDaysSince(ls)});
   }); });
@@ -10861,7 +11095,7 @@ async function doBillLookup(){
     wrap.innerHTML = `<p class="muted" style="font-size:12px;">No matching bills found.</p>`;
     return;
   }
-  const custName = (id)=> id ? ((customers.find(c=>c.id===id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
+  const custName = (id)=> id ? ((_byId(customers).get(id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
   wrap.innerHTML = matches.map(b=>`
     <div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:6px 0;">
       <div class="col" style="font-size:12.5px;">
@@ -10873,6 +11107,450 @@ async function doBillLookup(){
   `).join('');
 }
 
+/* ===================== Financial year closing (archive + carry forward) =====================
+   After years of use a shop holds tens of thousands of old bills that every report has to read.
+   Closing a year writes that year's finished records to an archive file (checked by reading it back),
+   removes them from the working database, and keeps everything that still matters today:
+   customers who still owe money keep their credit bills and ledger, store credit / points / stock are
+   plain numbers that simply carry on. An archived year can be opened to look up bills, or restored. */
+const FY_FOLDER = 'Manokshmi ClothBill Backups';
+function fyStartOf(d){ d = new Date(d); return d.getMonth()>=3 ? d.getFullYear() : d.getFullYear()-1; }
+function fyLabel(sy){ return sy+'-'+String((sy+1)%100).padStart(2,'0'); }
+function fyEndDate(sy){ return new Date(sy+1, 2, 31, 23, 59, 59, 999); }
+function fyHash(str){ let h = 2166136261>>>0; for(let i=0;i<str.length;i++){ h ^= str.charCodeAt(i); h = Math.imul(h,16777619)>>>0; } return h.toString(16)+':'+str.length; }
+function fyHasDisk(){ return !!(window.__TAURI__ && window.__TAURI__.fs && window.__TAURI__.path); }
+async function fyFilePath(name){
+  const T = window.__TAURI__, dir = await T.path.join(await T.path.documentDir(), FY_FOLDER);
+  await T.fs.mkdir(dir, {recursive:true});
+  return T.path.join(dir, name);
+}
+async function fyWriteFile(name, text){
+  const fs = window.__TAURI__.fs, file = await fyFilePath(name), tmp = file + '.tmp';
+  try{ await fs.writeTextFile(tmp, text); await fs.rename(tmp, file); }
+  catch(e){ await fs.writeTextFile(file, text); try{ await fs.remove(tmp); }catch(e2){} }
+  return file;
+}
+async function fyReadFile(name){ return window.__TAURI__.fs.readTextFile(await fyFilePath(name)); }
+const FY_ARCH_STORES = ['returns','stockAdjustments','expenses','purchasePriceHistory'];
+
+// Works out exactly what a close would archive and what must stay. Reads fresh data; changes nothing.
+async function fyBuildPlan(sy){
+  const [bills, rets, custs, adjs, exps, pph, prods] = await Promise.all(['bills','returns','customers','stockAdjustments','expenses','purchasePriceHistory','products'].map(n=>dbGetAll(n)));
+  const returnDays = SETTINGS.returnPeriodDays!=null ? SETTINGS.returnPeriodDays : 30;
+  const cut = new Date(Math.min(fyEndDate(sy).getTime(), Date.now() - Math.max(returnDays,45)*86400000));
+  const billsOf = new Map(), retsOf = new Map();
+  bills.forEach(b=>{ if(b.customerId){ let a = billsOf.get(b.customerId); if(!a){ a=[]; billsOf.set(b.customerId,a); } a.push(b); } });
+  rets.forEach(r=>{ if(r.billId){ let a = retsOf.get(r.billId); if(!a){ a=[]; retsOf.set(r.billId,a); } a.push(r); } });
+  const owing = new Set();
+  custs.forEach(c=>{
+    const rows = customerBillDues(c, billsOf.get(c.id)||[]);
+    if((c.creditBalance||0) > 0.005 || rows.some(r=>r.due>0.004)) owing.add(c.id);
+  });
+  const arch = new Set(), archBills = [];
+  let keptUnpaid = 0, keptRecent = 0, keptExchange = 0;
+  bills.forEach(b=>{
+    if(new Date(b.date) > cut){ keptRecent++; return; }
+    if((retsOf.get(b.id)||[]).some(r=>r.exchange && !r.exchangedToBillId)){ keptExchange++; return; }
+    const credit = Number(b.creditAmount||0) > 0 && !b.cancelled;
+    if(credit && !(b.customerId && !owing.has(b.customerId))){ keptUnpaid++; return; }
+    arch.add(b.id); archBills.push(b);
+  });
+  const archRets = rets.filter(r=> r.billId ? arch.has(r.billId) : new Date(r.date) <= cut);
+  const archAdj = adjs.filter(x=>new Date(x.date) <= cut);
+  const archExp = exps.filter(x=>new Date(x.date) <= cut);
+  const archPph = pph.filter(x=>new Date(x.date) <= cut);
+  const ledger = {}; let ledgerRows = 0;
+  custs.forEach(c=>{
+    if(owing.has(c.id) || !(c.ledger||[]).length) return;
+    const rows = c.ledger.filter(l=> new Date(l.date||l.at||0) <= cut && (!l.billId || arch.has(l.billId)));
+    if(rows.length){ ledger[c.id] = rows; ledgerRows += rows.length; }
+  });
+  // numbers for the year-end summary (what is being archived) + the position carried forward
+  const sum = {sales:0, tax:0, discount:0, bills:0, cancelled:0, byMonth:{}, byFY:{}, gst:{}, payments:{}, from:null, to:null};
+  archBills.forEach(b=>{
+    const dt = new Date(b.date); if(!sum.from || dt<sum.from) sum.from = dt; if(!sum.to || dt>sum.to) sum.to = dt;
+    if(b.cancelled){ sum.cancelled++; return; }
+    const fk = fyLabel(fyStartOf(dt)); const fyb = sum.byFY[fk] || (sum.byFY[fk] = {bills:0, sales:0});
+    fyb.bills++; fyb.sales += Number(b.grandTotal||0);
+    sum.bills++; sum.sales += Number(b.grandTotal||0); sum.tax += Number(b.taxTotal||0); sum.discount += Number(b.discountTotal||0);
+    const mk = localISO(dt).slice(0,7); const m = sum.byMonth[mk] || (sum.byMonth[mk] = {bills:0, sales:0, tax:0});
+    m.bills++; m.sales += Number(b.grandTotal||0); m.tax += Number(b.taxTotal||0);
+    (b.payments||[]).forEach(p=>{ sum.payments[p.mode] = (sum.payments[p.mode]||0) + Number(p.amount||0); });
+    try{ billTaxBreakdown(b).forEach(r=>{ const g = sum.gst[r.rate] || (sum.gst[r.rate] = {taxable:0, cgst:0, sgst:0}); g.taxable += r.taxable; g.cgst += r.cgst; g.sgst += r.sgst; }); }catch(e){}
+  });
+  const r2 = n=>Math.round(n*100)/100;
+  sum.sales = r2(sum.sales); sum.tax = r2(sum.tax); sum.discount = r2(sum.discount);
+  Object.values(sum.byMonth).forEach(m=>{ m.sales = r2(m.sales); m.tax = r2(m.tax); });
+  Object.values(sum.byFY).forEach(m=>{ m.sales = r2(m.sales); });
+  sum.returnsCount = archRets.length; sum.returnsValue = r2(archRets.reduce((s,r)=>s+Number(r.grossRefund!=null?r.grossRefund:r.totalRefund||0),0));
+  sum.expensesTotal = r2(archExp.reduce((s,x)=>s+Number(x.amount||0),0));
+  sum.from = sum.from ? sum.from.toISOString() : null; sum.to = sum.to ? sum.to.toISOString() : null;
+  const carry = {
+    stockQty: prods.reduce((s,p)=>s+(p.variants||[]).reduce((q,v)=>q+Number(v.stock||0),0),0),
+    stockValueCost: r2(prods.reduce((s,p)=>s+(p.variants||[]).reduce((q,v)=>q+Number(v.stock||0)*Number(v.costPrice||0),0),0)),
+    customerDues: r2(custs.reduce((s,c)=>s+Number(c.creditBalance||0),0)),
+    storeCredit: r2(custs.reduce((s,c)=>s+Number(c.storeCredit||0),0)),
+    points: custs.reduce((s,c)=>s+Number(c.loyaltyPoints||0),0),
+    customers: custs.length, products: prods.length
+  };
+  return {sy, cut, archBills, archRets, archAdj, archExp, archPph, ledger, ledgerRows,
+    kept:{unpaid:keptUnpaid, recent:keptRecent, exchange:keptExchange}, summary:sum, carry,
+    total: archBills.length + archRets.length + archAdj.length + archExp.length + archPph.length};
+}
+
+async function fyDeleteMany(store, rows){
+  const kp = ALL_STORE_KEYPATHS[store] || 'id';
+  await dbDeleteMany(store, rows.map(r=>r[kp]));
+}
+
+async function fyExecuteClose(sy, say){
+  say = say || (()=>{});
+  if(!fyHasDisk()) throw new Error(t('fy_needDesktop'));
+  const plan = await fyBuildPlan(sy);
+  if(!plan.total) throw new Error(t('fy_nothing'));
+  if(typeof window.clothBackupNow === 'function'){ say(t('fy_stepBackup')); await window.clothBackupNow(); }
+  say(t('fy_stepArchive'));
+  const stamp = localISO(new Date()).replace(/-/g,'');
+  const name = 'Archive-FY'+fyLabel(plan.sy)+'-'+stamp+'-'+Date.now().toString(36)+'.json';
+  const payload = {type:'clothbill-fy-archive', version:1, fy:fyLabel(plan.sy), cutoff:plan.cut.toISOString(),
+    createdAt:new Date().toISOString(), shop:SETTINGS.name||'', summary:plan.summary, carry:plan.carry,
+    counts:{bills:plan.archBills.length, returns:plan.archRets.length, stockAdjustments:plan.archAdj.length, expenses:plan.archExp.length, purchasePriceHistory:plan.archPph.length, ledgerRows:plan.ledgerRows},
+    data:{bills:plan.archBills, returns:plan.archRets, stockAdjustments:plan.archAdj, expenses:plan.archExp, purchasePriceHistory:plan.archPph, customerLedger:plan.ledger}};
+  const text = JSON.stringify(payload);
+  const hash = fyHash(text);
+  await fyWriteFile(name, text);
+  say(t('fy_stepVerify'));
+  const back = await fyReadFile(name);
+  let ok = back.length === text.length && fyHash(back) === hash;
+  if(ok){
+    const p = JSON.parse(back);
+    ok = p.data.bills.length===plan.archBills.length && p.data.returns.length===plan.archRets.length
+      && p.data.stockAdjustments.length===plan.archAdj.length && p.data.expenses.length===plan.archExp.length
+      && p.data.purchasePriceHistory.length===plan.archPph.length;
+  }
+  if(!ok) throw new Error(t('fy_verifyFailed'));
+  const closure = {id:'fy'+Date.now(), fy:fyLabel(plan.sy), file:name, hash, cutoff:plan.cut.toISOString(), closedAt:new Date().toISOString(),
+    counts:payload.counts, summary:{sales:plan.summary.sales, tax:plan.summary.tax, bills:plan.summary.bills, from:plan.summary.from, to:plan.summary.to, returnsValue:plan.summary.returnsValue, expensesTotal:plan.summary.expensesTotal}, carry:plan.carry, status:'closing'};
+  const list = (SETTINGS.fyClosures||[]).concat([closure]);
+  await saveSettings({fyClosures:list});
+  let mirrored = false;
+  if(SETTINGS.mirrorDir && window.clothMirrorWrite){ say(t('fy_stepMirror')); mirrored = await window.clothMirrorWrite(name, text); }
+  closure.mirrored = mirrored;
+  say(t('fy_stepRemove'));
+  await fyDeleteMany('bills', plan.archBills);
+  await fyDeleteMany('returns', plan.archRets);
+  await fyDeleteMany('stockAdjustments', plan.archAdj);
+  await fyDeleteMany('expenses', plan.archExp);
+  await fyDeleteMany('purchasePriceHistory', plan.archPph);
+  // Remember when each item was last sold, so the dead-stock report stays right after its bills are archived.
+  const lastSoldBy = {};
+  plan.archBills.forEach(b=>{ if(b.cancelled) return; (b.items||[]).forEach(it=>{ const k = it.productId+'-'+it.variantIndex; if(!lastSoldBy[k] || new Date(b.date) > new Date(lastSoldBy[k])) lastSoldBy[k] = b.date; }); });
+  const touchedProducts = {};
+  Object.keys(lastSoldBy).forEach(k=>{ const [pid,vi] = k.split('-'); (touchedProducts[pid] || (touchedProducts[pid] = [])).push([Number(vi), lastSoldBy[k]]); });
+  for(const pid of Object.keys(touchedProducts)){
+    const pr = await dbGet('products', Number(pid)); if(!pr) continue;
+    touchedProducts[pid].forEach(([vi,d])=>{ const v = (pr.variants||[])[vi]; if(v && (!v.lastSoldAt || new Date(d) > new Date(v.lastSoldAt))) v.lastSoldAt = d; });
+    await dbPut('products', pr);
+  }
+  const spentBy = {}, nBy = {};
+  plan.archBills.forEach(b=>{ if(b.customerId && !b.cancelled){ spentBy[b.customerId] = (spentBy[b.customerId]||0) + Number(b.grandTotal||0); nBy[b.customerId] = (nBy[b.customerId]||0)+1; } });
+  const cids = new Set([...Object.keys(plan.ledger), ...Object.keys(nBy)]);
+  for(const cid of cids){
+    const c = await dbGet('customers', Number(cid)); if(!c) continue;
+    const gone = new Set((plan.ledger[cid]||[]).map(r=>JSON.stringify(r)));
+    if(gone.size) c.ledger = (c.ledger||[]).filter(r=>!gone.has(JSON.stringify(r)));
+    c.archivedBills = (c.archivedBills||0) + (nBy[cid]||0);
+    c.archivedSpent = Math.round(((c.archivedSpent||0) + (spentBy[cid]||0))*100)/100;
+    await dbPut('customers', c);
+  }
+  closure.status = 'done';
+  await saveSettings({fyClosures:(SETTINGS.fyClosures||[]).map(x=>x.id===closure.id?closure:x)});
+  roBump('customers'); roBump('settings');
+  logAct('fy_close', 'Closed FY '+closure.fy+': archived '+plan.total+' records to '+name);
+  return closure;
+}
+
+// Put archived bills back into daily use. Used when an old bill must be returned or exchanged: the bill, its
+// returns and — if it belongs to a customer — everything archived for that customer (bills and ledger rows),
+// so that the customer's dues are still worked out correctly.
+async function fyPutBack(billId, customerId){
+  let n = 0;
+  for(const cl of (SETTINGS.fyClosures||[]).filter(c=>c.status==='done')){
+    let p; try{ p = JSON.parse(await fyReadFile(cl.file)); }catch(e){ continue; }
+    const bills = p.data.bills.filter(b=> b.id===billId || (customerId && b.customerId===customerId));
+    const ids = new Set(bills.map(b=>b.id));
+    for(const b of bills){ await dbPut('bills', b); n++; }
+    for(const r of (p.data.returns||[])) if(ids.has(r.billId)) await dbPut('returns', r);
+    if(customerId && (p.data.customerLedger||{})[customerId]){
+      const c = await dbGet('customers', customerId);
+      if(c){
+        const have = new Set((c.ledger||[]).map(r=>JSON.stringify(r)));
+        const add = p.data.customerLedger[customerId].filter(r=>!have.has(JSON.stringify(r)));
+        if(add.length){ c.ledger = (c.ledger||[]).concat(add).sort((a,b)=>new Date(a.date||a.at||0)-new Date(b.date||b.at||0)); await dbPut('customers', c); }
+      }
+    }
+  }
+  roBump('bills'); roBump('returns'); roBump('customers');
+  logAct('fy_bill_restore', 'Brought archived bill(s) back for a return/exchange: '+n);
+  return n;
+}
+async function fyFindInArchives(q){
+  const out = [];
+  for(const cl of (SETTINGS.fyClosures||[]).filter(c=>c.status==='done').slice().reverse()){
+    let p; try{ p = JSON.parse(await fyReadFile(cl.file)); }catch(e){ continue; }
+    for(const b of p.data.bills){ if(searchMatch(q,[b.invoiceNo])){ out.push({cl, bill:b}); if(out.length>=12) return out; } }
+  }
+  return out;
+}
+async function fyArchiveReturnLookup(q, box){
+  box.innerHTML = `<p class="muted" style="font-size:12.5px;">…</p>`;
+  const hits = await fyFindInArchives(q);
+  if(!hits.length){ box.innerHTML = `<p class="muted" style="font-size:12.5px;">${t('fy_archNoHit')}</p>`; return; }
+  box.innerHTML = `<p class="muted" style="font-size:12px;">${t('fy_archHitHint')}</p>` + hits.map((h,i)=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid var(--line);align-items:center;"><div style="font-size:13px;"><strong>${escapeHTML(h.bill.invoiceNo)}</strong> · ${fmtDate(h.bill.date)} · ${fmtMoney(h.bill.grandTotal)} <span class="tag">FY ${escapeHTML(h.cl.fy)}</span></div><button class="btn btn-primary btn-sm" data-fyhit="${i}">${t('fy_archUse')}</button></div>`).join('');
+  box.querySelectorAll('[data-fyhit]').forEach(b=>b.addEventListener('click', async ()=>{
+    const h = hits[Number(b.dataset.fyhit)]; b.disabled = true; b.textContent = '…';
+    try{ await fyPutBack(h.bill.id, h.bill.customerId||null); closeModal(); openReturnModal(h.bill.id); }
+    catch(e){ toast(String(e.message||e),'error'); b.disabled = false; }
+  }));
+}
+async function fyRestoreClosure(id){
+  const cl = (SETTINGS.fyClosures||[]).find(x=>x.id===id); if(!cl) throw new Error('not found');
+  const p = JSON.parse(await fyReadFile(cl.file));
+  for(const st of ['bills'].concat(FY_ARCH_STORES)){ for(const r of (p.data[st]||[])) await dbPut(st, r); roBump(st); }
+  const spent = {}, n = {};
+  (p.data.bills||[]).forEach(b=>{ if(b.customerId && !b.cancelled){ spent[b.customerId] = (spent[b.customerId]||0)+Number(b.grandTotal||0); n[b.customerId] = (n[b.customerId]||0)+1; } });
+  const cids = new Set([...Object.keys(p.data.customerLedger||{}), ...Object.keys(n)]);
+  for(const cid of cids){
+    const c = await dbGet('customers', Number(cid)); if(!c) continue;
+    const have = new Set((c.ledger||[]).map(r=>JSON.stringify(r)));
+    const add = ((p.data.customerLedger||{})[cid]||[]).filter(r=>!have.has(JSON.stringify(r)));
+    if(add.length) c.ledger = (c.ledger||[]).concat(add).sort((a,b)=>new Date(a.date||a.at||0)-new Date(b.date||b.at||0));
+    c.archivedBills = Math.max(0, (c.archivedBills||0) - (n[cid]||0));
+    c.archivedSpent = Math.max(0, Math.round(((c.archivedSpent||0) - (spent[cid]||0))*100)/100);
+    await dbPut('customers', c);
+  }
+  await saveSettings({fyClosures:(SETTINGS.fyClosures||[]).filter(x=>x.id!==id)});
+  roBump('customers'); roBump('settings');
+  logAct('fy_restore', 'Restored FY '+cl.fy+' archive '+cl.file);
+}
+
+function fyMoney(n){ return fmtMoney(Number(n||0)); }
+async function openFyArchiveManager(){
+  const list = (SETTINGS.fyClosures||[]).slice().reverse();
+  openModal({title:t('fy_archivesTitle'), wide:true,
+    bodyHTML: list.length ? `<table><thead><tr><th>${t('fy_colYear')}</th><th>${t('fy_colClosed')}</th><th class="num">${t('fy_colBills')}</th><th class="num">${t('fy_colSales')}</th><th></th></tr></thead><tbody>${
+      list.map(c=>`<tr><td><strong>${escapeHTML(c.fy)}</strong>${c.status!=='done'?` <span class="tag tag-amber">${escapeHTML(t('fy_incomplete'))}</span>`:''}<br><span class="muted" style="font-size:11px;">${escapeHTML(c.file)}</span></td><td>${fmtDate(c.closedAt)}</td><td class="num">${c.counts.bills}</td><td class="num">${fyMoney(c.summary.sales)}</td>
+      <td style="white-space:nowrap;"><button class="btn btn-outline btn-sm" data-fyopen="${c.id}">${t('fy_open')}</button> <button class="btn btn-outline btn-sm" data-fyrestore="${c.id}">${t('fy_restore')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty-state">${t('fy_noArchives')}</div>`,
+    footerHTML:`<button class="btn btn-outline" onclick="closeModal()">${t('fy_closeWin')}</button>`,
+    onMount:()=>{
+      document.querySelectorAll('[data-fyopen]').forEach(b=>b.addEventListener('click',()=>openFyArchive(b.dataset.fyopen)));
+      document.querySelectorAll('[data-fyrestore]').forEach(b=>b.addEventListener('click',async()=>{
+        if(!confirm(t('fy_restoreConfirm'))) return;
+        b.disabled = true; b.textContent = '…';
+        try{ await fyRestoreClosure(b.dataset.fyrestore); toast(t('fy_restored'),'success'); closeModal(); showView('settings'); try{ openSettingsGroup('backup'); }catch(e){} }
+        catch(e){ toast(String(e.message||e),'error'); b.disabled=false; b.textContent=t('fy_restore'); }
+      }));
+    }});
+}
+async function openFyArchive(id){
+  const cl = (SETTINGS.fyClosures||[]).find(x=>x.id===id); if(!cl) return;
+  let p;
+  try{ p = JSON.parse(await fyReadFile(cl.file)); }catch(e){ toast(t('fy_fileMissing'),'error'); return; }
+  const custs = await dbGetAll('customers'); const cm = new Map(custs.map(c=>[c.id,c]));
+  const S = p.summary;
+  const months = Object.keys(S.byMonth).sort();
+  const gst = Object.keys(S.gst).sort((a,b)=>a-b);
+  const retsOf = {}; (p.data.returns||[]).forEach(r=>{ (retsOf[r.billId]||(retsOf[r.billId]=[])).push(r); });
+  const bills = p.data.bills.slice().sort((a,b)=>new Date(b.date)-new Date(a.date));
+  const rowsHTML = q=>{
+    const f = q ? bills.filter(b=>{ const c = b.customerId ? cm.get(b.customerId) : null; return searchMatch(q, [b.invoiceNo, c&&c.name, String(b.grandTotal), ...(b.items||[]).map(i=>i.name)], [c&&c.phone]); }) : bills;
+    return f.slice(0,200).map(b=>{ const c = b.customerId ? cm.get(b.customerId) : null; return `<tr${b.cancelled?' class="row-cancelled"':''}><td>${escapeHTML(b.invoiceNo)}</td><td>${fmtDate(b.date)}</td><td>${c?escapeHTML(c.name):t('bill_walkIn')}</td><td class="num">${fmtMoney(b.grandTotal)}</td><td><button class="btn btn-outline btn-sm" data-fybill="${b.id}">${t('sales_viewBtn')}</button></td></tr>`; }).join('') + (f.length>200?`<tr><td colspan="5" class="muted" style="text-align:center;">${escapeHTML(t('cap_showingFirst').replace('{0}',200).replace('{1}',f.length))}</td></tr>`:'') || `<tr><td colspan="5" class="muted" style="text-align:center;">${t('sales_noSearchMatch')}</td></tr>`;
+  };
+  openModal({title:t('fy_archiveOf').replace('{0}', cl.fy), wide:true,
+    bodyHTML:`
+      <div class="stat-tiles" style="margin-bottom:10px;">
+        <div class="stat-tile"><div class="label">${t('fy_colSales')}</div><div class="value small">${fyMoney(S.sales)}</div></div>
+        <div class="stat-tile"><div class="label">${t('fy_colBills')}</div><div class="value small">${S.bills}</div></div>
+        <div class="stat-tile"><div class="label">${t('sales_tileGstCollected')}</div><div class="value small">${fyMoney(S.tax)}</div></div>
+        <div class="stat-tile"><div class="label">${t('ret_tile')}</div><div class="value small">${fyMoney(S.returnsValue)}</div></div>
+        <div class="stat-tile"><div class="label">${t('fy_expenses')}</div><div class="value small">${fyMoney(S.expensesTotal)}</div></div>
+      </div>
+      ${S.byFY && Object.keys(S.byFY).length>1 ? `<p class="muted" style="font-size:12px;margin:0 0 4px;">${t('fy_yearsIncluded')}: ${Object.keys(S.byFY).sort().map(k=>escapeHTML(k)+' — '+S.byFY[k].bills+' · '+fyMoney(S.byFY[k].sales)).join(' | ')}</p>` : ''}
+      <p class="muted" style="font-size:12px;">${fmtDate(S.from)} → ${fmtDate(S.to)} · ${t('fy_carriedAtClose')}: ${t('fy_stockQty')} ${p.carry.stockQty} · ${t('fy_stockValue')} ${fyMoney(p.carry.stockValueCost)} · ${t('fy_dues')} ${fyMoney(p.carry.customerDues)}</p>
+      <div class="row" style="align-items:flex-start;gap:14px;">
+        <div class="col"><h3 class="sub-title">${t('fy_byMonth')}</h3><table><thead><tr><th>${t('fy_month')}</th><th class="num">${t('fy_colBills')}</th><th class="num">${t('fy_colSales')}</th><th class="num">GST</th></tr></thead><tbody>${months.map(m=>`<tr><td>${m}</td><td class="num">${S.byMonth[m].bills}</td><td class="num">${fyMoney(S.byMonth[m].sales)}</td><td class="num">${fyMoney(S.byMonth[m].tax)}</td></tr>`).join('')}</tbody></table></div>
+        <div class="col"><h3 class="sub-title">${t('acct_rateWiseSummary')}</h3><table><thead><tr><th>${t('th_gstRate')}</th><th class="num">${t('th_taxableValue')}</th><th class="num">${t('th_cgst')}</th><th class="num">${t('th_sgst')}</th></tr></thead><tbody>${gst.map(r=>`<tr><td>${r}%</td><td class="num">${fyMoney(S.gst[r].taxable)}</td><td class="num">${fyMoney(S.gst[r].cgst)}</td><td class="num">${fyMoney(S.gst[r].sgst)}</td></tr>`).join('')}</tbody></table></div>
+      </div>
+      <h3 class="sub-title" style="margin-top:12px;">${t('fy_findBill')}</h3>
+      <input id="fyBillSearch" type="search" autocomplete="off" placeholder="${escapeHTML(t('sales_searchPH'))}" style="width:100%;margin-bottom:6px;">
+      <div style="max-height:300px;overflow:auto;"><table><thead><tr><th>${t('th_invoice')}</th><th>${t('th_date')}</th><th>${t('th_customer')}</th><th class="num">${t('th_amount')}</th><th></th></tr></thead><tbody id="fyBillRows">${rowsHTML('')}</tbody></table></div>`,
+    footerHTML:`<button class="btn btn-outline" id="fyBackBtn">${t('fy_back')}</button> <button class="btn btn-outline" id="fyCsvBtn">${t('inv_exportCsvBtn')}</button>`,
+    onMount:()=>{
+      const wire = ()=>document.querySelectorAll('[data-fybill]').forEach(b=>b.addEventListener('click',()=>{
+        const bill = bills.find(x=>String(x.id)===b.dataset.fybill); if(!bill) return;
+        bill._returns = retsOf[bill.id] || [];
+        showInvoiceModal(bill);
+      }));
+      wire();
+      document.getElementById('fyBillSearch').addEventListener('input', e=>{ document.getElementById('fyBillRows').innerHTML = rowsHTML(e.target.value); wire(); });
+      document.getElementById('fyBackBtn').addEventListener('click', ()=>openFyArchiveManager());
+      document.getElementById('fyCsvBtn').addEventListener('click', ()=>{
+        const lines = [toCSVRow(['Invoice','Date','Customer','Total','Status'])];
+        bills.forEach(b=>{ const c = b.customerId ? cm.get(b.customerId) : null; lines.push(toCSVRow([b.invoiceNo, fmtDate(b.date), c?c.name:'Walk-in', b.grandTotal, b.cancelled?'cancelled':b.status])); });
+        const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([lines.join('\r\n')],{type:'text/csv'})); a.download = 'archive-'+cl.fy+'.csv'; a.click();
+      });
+    }});
+}
+
+async function openFyCloseModal(sy){
+  if(!isOwner()) return;
+  if(!fyHasDisk()){ toast(t('fy_needDesktop'),'error'); return; }
+  openModal({title:t('fy_closeTitle').replace('{0}',fyLabel(sy)), bodyHTML:`<div class="muted">…</div>`, footerHTML:''});
+  let plan;
+  try{ plan = await fyBuildPlan(sy); }catch(e){ toast(String(e.message||e),'error'); closeModal(); return; }
+  if(!plan.total){ document.getElementById('modalBody').innerHTML = `<div class="empty-state">${t('fy_nothing')}</div>`; document.getElementById('modalFooter').innerHTML = `<button class="btn btn-outline" onclick="closeModal()">OK</button>`; return; }
+  const S = plan.summary, K = plan.kept;
+  document.getElementById('modalBody').innerHTML = `
+    <p style="margin-top:0;">${t('fy_closeExplain')}</p>
+    <table><tbody>
+      <tr><td>${t('fy_willArchive')}</td><td class="num"><strong>${plan.archBills.length}</strong> ${t('fy_bills')} · ${plan.archRets.length} ${t('fy_returns')} · ${plan.archExp.length} ${t('fy_expenses')} · ${plan.archAdj.length} ${t('fy_stockLogs')}</td></tr>
+      ${Object.keys(S.byFY).length>1 ? `<tr><td>${t('fy_yearsIncluded')}</td><td class="num">${Object.keys(S.byFY).sort().map(k=>escapeHTML(k)+': '+S.byFY[k].bills).join(' · ')}</td></tr>` : ''}
+      <tr><td>${t('fy_yearSales')}</td><td class="num">${fyMoney(S.sales)} (${S.bills} ${t('fy_bills')})</td></tr>
+      <tr><td>${t('fy_keptUnpaid')}</td><td class="num">${K.unpaid}</td></tr>
+      <tr><td>${t('fy_keptRecent')}</td><td class="num">${K.recent}</td></tr>
+      ${K.exchange?`<tr><td>${t('fy_keptExchange')}</td><td class="num">${K.exchange}</td></tr>`:''}
+      <tr><td>${t('fy_carried')}</td><td class="num">${t('fy_dues')} ${fyMoney(plan.carry.customerDues)} · ${t('fy_storeCredit')} ${fyMoney(plan.carry.storeCredit)} · ${t('fy_points')} ${plan.carry.points} · ${t('fy_stockQty')} ${plan.carry.stockQty}</td></tr>
+    </tbody></table>
+    <p class="muted" style="font-size:12px;">${t('fy_closeSafety')}</p>
+    ${SETTINGS.mirrorDir ? '' : `<p style="font-size:12px;color:#b3261e;font-weight:600;">${t('fy_noMirror')}</p>`}
+    <div class="field"><label>${t('fy_typeClose')}</label><input id="fyConfirmInput" autocomplete="off" placeholder="CLOSE"></div>
+    <div id="fyProgress" class="muted" style="font-size:12.5px;min-height:18px;"></div>`;
+  document.getElementById('modalFooter').innerHTML = `<button class="btn btn-outline" onclick="closeModal()" id="fyCancelBtn">${t('acct_cancelBtn')}</button> <button class="btn btn-danger" id="fyGoBtn">${t('fy_closeBtn')}</button>`;
+  document.getElementById('fyGoBtn').addEventListener('click', async ()=>{
+    if(document.getElementById('fyConfirmInput').value.trim().toUpperCase()!=='CLOSE'){ toast(t('fy_typeCloseErr'),'error'); return; }
+    const go = document.getElementById('fyGoBtn'); go.disabled = true; document.getElementById('fyCancelBtn').disabled = true;
+    try{
+      await fyExecuteClose(sy, m=>{ const el = document.getElementById('fyProgress'); if(el) el.textContent = m; });
+      toast(t('fy_done'),'success'); closeModal(); showView('settings'); try{ openSettingsGroup('backup'); }catch(e){}
+    }catch(e){
+      document.getElementById('fyProgress').innerHTML = `<span style="color:#b3261e;font-weight:600;">${escapeHTML(String(e.message||e))}</span> ${escapeHTML(t('fy_failedSafe'))}`;
+      document.getElementById('fyCancelBtn').disabled = false;
+    }
+  });
+}
+
+async function fyDashboardNudge(){
+  const box = document.getElementById('fyNudge');
+  if(!box || !isOwner() || !fyHasDisk()) return;
+  const bs = await dbGetAllRO('bills');
+  const bar = (html, btns)=>`<div style="background:var(--gold-soft,#fff4d6);border:1px solid var(--gold,#d6a419);border-radius:9px;padding:9px 14px;margin-bottom:10px;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">${html} ${btns}</div>`;
+  let out = '';
+  const nowIso = new Date().toISOString();
+  const errBad = SETTINGS.mirrorDir && SETTINGS.mirrorLastErr && (!SETTINGS.mirrorLastOk || (SETTINGS.mirrorLastErrAt||'') > SETTINGS.mirrorLastOk);
+  if(errBad) out += bar(`<span style="color:#b3261e;font-weight:600;">${escapeHTML(t('mir_failed'))}</span>`, `<button class="btn btn-primary btn-sm" data-fygo="1">${escapeHTML(t('mir_fix'))}</button>`);
+  else if(!SETTINGS.mirrorDir && bs.length >= 50 && !(SETTINGS.mirrorNudgeUntil && SETTINGS.mirrorNudgeUntil > nowIso))
+    out += bar(escapeHTML(t('mir_nudge')), `<button class="btn btn-primary btn-sm" data-fygo="1">${escapeHTML(t('mir_setNow'))}</button> <button class="btn btn-outline btn-sm" id="mirLater">${escapeHTML(t('mir_later'))}</button>`);
+  if(bs.length >= 15000){
+    const lim = Date.now() - 45*86400000, now = new Date();
+    const ok = bs.some(b=>{ const d = new Date(b.date); return d.getTime() < lim && fyEndDate(fyStartOf(d)) < now && !(Number(b.creditAmount||0) > 0); });
+    if(ok) out += bar(escapeHTML(t('fy_nudge').replace('{0}', bs.length)), `<button class="btn btn-primary btn-sm" data-fygo="1">${escapeHTML(t('fy_nudgeBtn'))}</button>`);
+  }
+  if(!out) return;
+  box.innerHTML = out;
+  box.querySelectorAll('[data-fygo]').forEach(b=>b.addEventListener('click', ()=>{ showView('settings'); try{ openSettingsGroup('backup'); }catch(e){} }));
+  const lt = document.getElementById('mirLater');
+  if(lt) lt.addEventListener('click', async ()=>{ await saveSettings({mirrorNudgeUntil:new Date(Date.now()+14*86400000).toISOString()}); box.innerHTML = ''; fyDashboardNudge(); });
+}
+
+// Second copy of backups and year archives in a folder the shop picks (pen drive, Google Drive / OneDrive folder).
+function mirrorCardHTML(){
+  return `<div class="card" style="margin-top:14px;">
+    <h2 class="section-title" id="set_mirrorCard">${t('mir_title')}</h2>
+    <p class="muted" style="font-size:12.5px;">${t('mir_hint')}</p>
+    <div id="mirStatus" style="font-size:12.5px;margin-bottom:8px;"></div>
+    <div class="row" style="gap:8px;flex-wrap:wrap;">
+      <button class="btn btn-primary" id="mirChoose">${t('mir_choose')}</button>
+      <button class="btn btn-outline" id="mirNow">${t('mir_copyNow')}</button>
+      <button class="btn btn-outline" id="mirClear">${t('mir_clear')}</button>
+    </div>
+  </div>`;
+}
+function mirrorStatusHTML(){
+  if(!fyHasDisk()) return `<span class="muted">${escapeHTML(t('fy_needDesktop'))}</span>`;
+  if(!SETTINGS.mirrorDir) return `<span style="color:#b3261e;font-weight:600;">${escapeHTML(t('mir_notSet'))}</span>`;
+  const bad = SETTINGS.mirrorLastErr && (!SETTINGS.mirrorLastOk || (SETTINGS.mirrorLastErrAt||'') > SETTINGS.mirrorLastOk);
+  return `${escapeHTML(t('mir_folder'))}: <strong>${escapeHTML(SETTINGS.mirrorDir)}</strong><br>` +
+    (SETTINGS.mirrorLastOk ? `<span class="muted">${escapeHTML(t('mir_lastOk'))}: ${escapeHTML(fmtDateExact(SETTINGS.mirrorLastOk))}</span>` : '') +
+    (bad ? `<br><span style="color:#b3261e;font-weight:600;">${escapeHTML(t('mir_failed'))} (${escapeHTML(SETTINGS.mirrorLastErr)})</span>` : '');
+}
+function wireMirrorCard(){
+  const st = document.getElementById('mirStatus'); if(!st) return;
+  const draw = ()=>{ st.innerHTML = mirrorStatusHTML(); };
+  draw();
+  document.getElementById('mirChoose').addEventListener('click', async ()=>{
+    if(!fyHasDisk() || !window.__TAURI__.dialog){ toast(t('fy_needDesktop'),'error'); return; }
+    try{
+      const dir = await window.__TAURI__.dialog.open({directory:true, multiple:false, title:t('mir_choose')});
+      if(!dir) return;
+      await saveSettings({mirrorDir:String(dir), mirrorLastErr:''});
+      const n = window.clothMirrorNow ? await window.clothMirrorNow() : 0;
+      draw(); toast(t('mir_saved').replace('{0}', n), 'success');
+    }catch(e){ toast(String(e.message||e),'error'); }
+  });
+  document.getElementById('mirNow').addEventListener('click', async ()=>{
+    if(!SETTINGS.mirrorDir){ toast(t('mir_notSet'),'error'); return; }
+    const n = window.clothMirrorNow ? await window.clothMirrorNow() : 0; draw();
+    toast(SETTINGS.mirrorLastErr ? t('mir_failed') : t('mir_saved').replace('{0}', n), SETTINGS.mirrorLastErr ? 'error' : 'success');
+  });
+  document.getElementById('mirClear').addEventListener('click', async ()=>{ await saveSettings({mirrorDir:'', mirrorLastErr:''}); draw(); });
+}
+// The Settings card: which finished years still have bills in the working data, plus the archive list.
+function fyCardHTML(){
+  return `<div class="card" style="margin-top:14px;">
+    <h2 class="section-title" id="set_fyCard">${t('fy_cardTitle')}</h2>
+    <p class="muted" style="font-size:12.5px;">${t('fy_cardHint')}</p>
+    <div id="fyStatus" class="muted" style="font-size:12.5px;margin-bottom:8px;"></div>
+    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end;">
+      <div class="field" style="margin-bottom:0;min-width:160px;"><label style="font-size:11px;">${t('fy_pickYear')}</label><select id="fyPick"></select></div>
+      <button class="btn btn-primary" id="fyCloseBtn">${t('fy_closeYearBtn')}</button>
+      <button class="btn btn-outline" id="fyArchivesBtn">${t('fy_archivesBtn')}</button>
+    </div>
+  </div>`;
+}
+async function wireFyCard(){
+  const pick = document.getElementById('fyPick'); if(!pick) return;
+  const bills = await dbGetAllRO('bills');
+  const years = new Set(); let oldest = null;
+  bills.forEach(b=>{ const d = new Date(b.date); if(!oldest || d<oldest) oldest = d; const sy = fyStartOf(d); if(fyEndDate(sy) < new Date()) years.add(sy); });
+  const list = [...years].sort((a,b)=>b-a);
+  pick.innerHTML = list.length ? list.map(sy=>`<option value="${sy}">${fyLabel(sy)}</option>`).join('') : `<option value="">—</option>`;
+  const st = document.getElementById('fyStatus');
+  if(st) st.textContent = t('fy_status').replace('{0}', bills.length).replace('{1}', oldest ? fmtDate(oldest) : '—') + (list.length ? ' ' + t('fy_statusReady').replace('{0}', list.map(fyLabel).join(', ')) : '');
+  document.getElementById('fyCloseBtn').addEventListener('click', ()=>{ if(!pick.value){ toast(t('fy_nothing'),'error'); return; } openFyCloseModal(Number(pick.value)); });
+  document.getElementById('fyArchivesBtn').addEventListener('click', openFyArchiveManager);
+}
+
+// Wrong PC clock (flat CMOS battery, Windows date reset after a power cut, date changed by mistake)
+// puts the wrong date on every bill and breaks reports. We remember the newest bill time and warn
+// when the computer's clock is clearly behind it.
+function clockSkewInfo(){
+  const last = SETTINGS.lastBillAt ? new Date(SETTINGS.lastBillAt) : null;
+  if(!last || isNaN(last)) return null;
+  const now = new Date();
+  return (last.getTime() - now.getTime() > 3600*1000) ? {last, now} : null;
+}
+function showClockSkewBanner(){
+  const el = document.getElementById('view-billing'); if(!el) return;
+  let bar = document.getElementById('clockSkewBar');
+  const sk = clockSkewInfo();
+  if(!sk){ if(bar) bar.remove(); return; }
+  if(!bar){ bar = document.createElement('div'); bar.id = 'clockSkewBar'; bar.style.cssText = 'background:#b3261e;color:#fff;padding:9px 14px;border-radius:9px;margin-bottom:10px;font-weight:600;font-size:13px;'; el.prepend(bar); }
+  bar.textContent = t('clk_warn').replace('{0}', fmtDateExact(sk.now.toISOString())).replace('{1}', fmtDateExact(sk.last.toISOString()));
+}
+async function noteBillClock(){
+  const nowIso = new Date().toISOString();
+  if(!SETTINGS.lastBillAt || nowIso > SETTINGS.lastBillAt) await saveSettings({lastBillAt: nowIso});
+}
 async function renderBilling(){
   const el = document.getElementById('view-billing');
   el.classList.toggle('touch-billing', !!SETTINGS.touchFriendlyBilling);
@@ -11145,12 +11823,13 @@ async function renderBilling(){
   renderTodaysSalesStrip();
   renderQuotationsList();
   renderBookingsList();
+  showClockSkewBanner();
 }
 
 async function renderTodaysSalesStrip(){
   const wrap = document.getElementById('todaysSalesStrip');
   if(!wrap) return;
-  const bills = scopeBillsToActiveFirm(await scopedLiveBills());
+  const bills = scopeBillsToActiveFirm(await scopedLiveBillsRO());
   const todayStr = new Date().toDateString();
   const todays = bills.filter(b=>new Date(b.date).toDateString()===todayStr);
   // Sales and cash collected are no longer shown in the billing window (they are on the Dashboard and in Accounts).
@@ -11910,7 +12589,7 @@ async function renderQuotationsList(){
   if(quotations.length===0){ wrap.innerHTML = `<div class="muted" style="font-size:12.5px;">No saved quotations.</div>`; return; }
   quotations.sort((a,b)=>new Date(b.date)-new Date(a.date));
   const customers = await scopedGetAll('customers');
-  const custName = (id)=> id ? ((customers.find(c=>c.id===id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
+  const custName = (id)=> id ? ((_byId(customers).get(id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
   wrap.innerHTML = quotations.map(q=>`
     <div class="row" style="justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding:6px 0;">
       <div style="font-size:12.5px;"><strong>${escapeHTML(q.quoteNumber)}</strong> — ${escapeHTML(custName(q.customerId))}<br><span class="muted" style="font-size:11px;">${fmtDate(q.date)} · ${q.items.length} item(s) · ${fmtMoney(q.totals.grandTotal)}</span></div>
@@ -12096,7 +12775,7 @@ async function renderBookingsList(){
   if(badge){ if(open.length>0){ badge.style.display=''; badge.textContent = open.length; } else { badge.style.display='none'; } }
   if(open.length===0){ wrap.innerHTML = `<div class="muted" style="font-size:12.5px;">No open bookings.</div>`; return; }
   const customers = await scopedGetAll('customers');
-  const custName = (id)=> ((customers.find(c=>c.id===id)||{}).name || t('acct_customerFallback'));
+  const custName = (id)=> ((_byId(customers).get(id)||{}).name || t('acct_customerFallback'));
   wrap.innerHTML = open.map(b=>`
     <div class="row" style="justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding:6px 0;">
       <div style="font-size:12.5px;"><strong>${escapeHTML(b.bookingNumber)}</strong> — ${escapeHTML(custName(b.customerId))}<br><span class="muted" style="font-size:11px;">${fmtDate(b.date)} · ${b.items.length} item(s) · Advance ${fmtMoney(b.advanceAmount)} of est. ${fmtMoney(b.totalEstimate)}</span></div>
@@ -12581,6 +13260,7 @@ async function finalizeCheckoutInner(tot, getAmountDue){
   let billId = null, kids = null;
   if(doSplit){ kids = await saveSplitBills(bill); bill = kids[0]; billId = bill.id; }
   else { billId = await dbAdd('bills', bill); bill.id = billId; }
+  try{ await noteBillClock(); }catch(e){}
   if(_replacedOld){
     try{ const _o = await dbGet('bills', _replacedOld.id); if(_o){ _o.replacedBy = {billId, invoiceNo:bill.invoiceNo}; await dbPut('bills', _o); } }catch(e){}
     logAct('bill_edit', _replacedOld.invoiceNo+' edited: replaced by '+bill.invoiceNo+' ('+_replacedOld.grandTotal+' -> '+bill.grandTotal+')', {a:bill.grandTotal||0});
@@ -13503,6 +14183,8 @@ async function renderCustomerTable(){
   if(rseq!==CUST_RENDER_SEQ) return;
   if(srchNorm(CUST_SEARCH)) customers = customers.filter(c=>searchMatch(CUST_SEARCH, [c.name, c.city, c.email], [c.phone]));
   customers.sort((a,b)=>String(a.name||'').localeCompare(String(b.name||'')));
+  const _custTotal = customers.length, _CUST_CAP = 400;
+  if(_custTotal > _CUST_CAP) customers = customers.slice(0, _CUST_CAP);
   if(customers.length===0){
     wrap.innerHTML = `<div class="empty-state">${t('cust_noCustomersYet')}</div>`;
     return;
@@ -13527,6 +14209,7 @@ async function renderCustomerTable(){
         `).join('')}
       </tbody>
     </table>
+    ${_custTotal > _CUST_CAP ? `<div class="muted" style="text-align:center;font-size:12px;padding:10px;">${escapeHTML(t('cap_showingFirst').replace('{0}',_CUST_CAP).replace('{1}',_custTotal))} ${escapeHTML(t('cap_useSearch'))}</div>` : ''}
   `;
 }
 
@@ -14076,7 +14759,7 @@ async function renderSalesData(){
   // Guard: this can be called (e.g. after processing a return from Billing) even when the
   // Sales view — owner-only — has never been rendered in this session, so its elements don't exist yet.
   if(!document.getElementById('salesStatTiles')) return;
-  const allBills = scopeBillsToActiveFirm(await scopedGetAll('bills'));
+  const allBills = scopeBillsToActiveFirm(await scopedGetAllRO('bills'));
   const {from,to} = rangeToDates(SALES_RANGE);
   const bills = allBills.filter(b=>{
     const d = new Date(b.date);
@@ -14091,7 +14774,7 @@ async function renderSalesData(){
   const totalTax = live.reduce((s,b)=>s+b.taxTotal,0);
   const totalCredit = live.reduce((s,b)=>s+(b.creditAmount||0),0);
   const avgBill = live.length ? totalRevenue/live.length : 0;
-  const retsInRange = (await scopedGetAll('returns')).filter(r=>{ const d = new Date(r.date); return d>=from && d<=to; });
+  const retsInRange = (await scopedGetAllRO('returns')).filter(r=>{ const d = new Date(r.date); return d>=from && d<=to; });
   const retValue = retsInRange.reduce((s,r)=>s+Number(r.grossRefund!=null ? r.grossRefund : r.totalRefund||0),0);
   let cashRefunded = 0;
   try{ cashRefunded = (await collectMoneyMovements(localISO(from), localISO(to))).filter(m=>m.type==='Refund').reduce((n,m)=>n+Number(m.amountOut||0),0); }catch(e){}
@@ -14113,7 +14796,7 @@ async function renderSalesData(){
   const _q = (SALES_SEARCH||'').trim();
   let listBills = bills;
   if(_q){
-    const _custs = await scopedGetAll('customers');
+    const _custs = await scopedGetAllRO('customers');
     const _cmap = {}; _custs.forEach(c=>{ _cmap[c.id] = c; });
     listBills = allBills.filter(b=>{
       const c = b.customerId ? _cmap[b.customerId] : null;
@@ -14121,6 +14804,9 @@ async function renderSalesData(){
     }).sort((a,b)=> new Date(b.date)-new Date(a.date)).slice(0,200);
   }
   { const _h = document.getElementById('salesSearchHint'); if(_h) _h.style.display = _q ? '' : 'none'; }
+  const _salesTotalRows = listBills.length;
+  const _SALES_CAP = 300;          // a busy shop has tens of thousands of bills; draw the newest 300, search finds the rest
+  if(_salesTotalRows > _SALES_CAP) listBills = listBills.slice(0, _SALES_CAP);
   if(listBills.length===0){
     histWrap.innerHTML = `<div class="empty-state">${_q ? t('sales_noSearchMatch') : t('staff_noSalesEmpty')}</div>`;
   } else {
@@ -14132,11 +14818,13 @@ async function renderSalesData(){
     }
     // What each credit bill still owes, worked out from the customer's ledger (so a payment taken later shows here).
     const dueByBill = {};
-    const everyBill = await dbGetAll('bills');
-    const everyReturn = await dbGetAll('returns');
+    const everyBill = await dbGetAllRO('bills');
+    const everyReturn = await dbGetAllRO('returns');
+    const _billsOf = new Map();
+    for(const x of everyBill){ if(x.customerId){ let a = _billsOf.get(x.customerId); if(!a){ a = []; _billsOf.set(x.customerId, a); } a.push(x); } }
     for(const cid of Object.keys(customerCache)){
       const c = customerCache[cid]; if(!c) continue;
-      customerBillDues(c, everyBill.filter(x=>x.customerId===c.id)).forEach(r=>{ dueByBill[r.bill.id] = r; });
+      customerBillDues(c, _billsOf.get(c.id) || []).forEach(r=>{ dueByBill[r.bill.id] = r; });
     }
     histWrap.innerHTML = `
       <table>
@@ -14180,6 +14868,7 @@ async function renderSalesData(){
           }).join('')}
         </tbody>
       </table>
+      ${_salesTotalRows > _SALES_CAP ? `<div class="muted" style="text-align:center;font-size:12px;padding:10px;">${escapeHTML(t('cap_showingFirst').replace('{0}',_SALES_CAP).replace('{1}',_salesTotalRows))}</div>` : ''}
     `;
   }
 
@@ -15066,7 +15755,7 @@ function refundSplit(bill, gross){
 async function openQuickReturnModal(){
   const [rawBills, customers] = await Promise.all([scopedLiveBills(), scopedGetAll('customers')]);
   const bills = scopeBillsToActiveFirm(rawBills).sort((a,b)=>new Date(b.date)-new Date(a.date));
-  const cname = (id)=> id ? ((customers.find(c=>c.id===id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
+  const cname = (id)=> id ? ((_byId(customers).get(id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
   const find = (q)=>{
     q = String(q||'').trim().toLowerCase();
     if(!q) return bills.slice(0,10);
@@ -15092,6 +15781,10 @@ async function openQuickReturnModal(){
             <div style="text-align:right;font-size:12px;white-space:nowrap;">${fmtMoney(b.grandTotal)}<br><span class="muted" style="font-size:11px;">${fmtDate(b.date)}</span></div>
           </div>`).join('') : `<p class="muted" style="font-size:12.5px;padding:8px;">${t('qr_none')}</p>`;
         list.querySelectorAll('.qr-row').forEach(r=>r.addEventListener('click', ()=>{ closeModal(); openReturnModal(parseInt(r.dataset.id)); }));
+        if(inp.value.trim() && fyHasDisk() && (SETTINGS.fyClosures||[]).some(c=>c.status==='done')){
+          list.innerHTML += `<div style="padding:4px 8px;"><button class="btn btn-outline btn-sm" id="qr_arch" type="button">${t('fy_archSearchBtn')}</button><div id="qr_archBox"></div></div>`;
+          document.getElementById('qr_arch').addEventListener('click', ()=>fyArchiveReturnLookup(inp.value.trim(), document.getElementById('qr_archBox')));
+        }
       };
       inp.addEventListener('input', draw);
       inp.addEventListener('keydown', e=>{ if(e.key==='Enter'){ const f = list.querySelector('.qr-row'); if(f) f.click(); } });
@@ -17330,6 +18023,7 @@ async function renderDashboard(){
     : '';
   el.innerHTML = `
     ${firmScopeNote}
+    <div id="fyNudge"></div>
     <div class="stat-tiles" id="dashStatTiles"></div>
     <div class="row" style="align-items:flex-start;">
       <div class="col" style="flex:1.4;min-width:340px;">
@@ -17363,7 +18057,7 @@ async function renderDashboard(){
   `;
 
   const [products, rawBills, customers, requirements, suppliers] = await Promise.all([
-    scopedGetAll('products'), scopedLiveBills(), scopedGetAll('customers'), scopedGetAll('requirements'), scopedGetAll('suppliers')
+    scopedGetAll('products'), scopedLiveBillsRO(), scopedGetAllRO('customers'), scopedGetAll('requirements'), scopedGetAllRO('suppliers')
   ]);
   const bills = scopeBillsToActiveFirm(rawBills);
 
@@ -17387,6 +18081,7 @@ async function renderDashboard(){
     .sort((a,b)=>a.reminderDate.localeCompare(b.reminderDate));
   const totalPayables = Math.round(suppliers.reduce((s,x)=>s+(x.balanceDue||0),0)*100)/100;
 
+  fyDashboardNudge().catch(()=>{});
   document.getElementById('dashStatTiles').innerHTML = `
     <div class="stat-tile"><div class="label">${iconSVG('billing',13)} ${t('dash_todaySales')}</div><div class="value">${fmtMoney(todaySales)}</div></div>
     <div class="stat-tile"><div class="label">${iconSVG('trends',13)} ${t('dash_last7')}</div><div class="value small">${fmtMoney(weekSales)}</div></div>
@@ -17564,7 +18259,7 @@ async function renderTrends(){
 }
 
 async function renderTrendsData(){
-  const [rawBills, allProducts] = await Promise.all([scopedLiveBills(), scopedGetAll('products')]);
+  const [rawBills, allProducts] = await Promise.all([scopedLiveBillsRO(), scopedGetAll('products')]);
   const allBills = scopeBillsToActiveFirm(rawBills);
   const {from,to} = trendsRangeToDates(TRENDS_RANGE);
   const inRange = allBills.filter(b=>{ const d=new Date(b.date); return d>=from && d<=to; });
@@ -17705,7 +18400,7 @@ async function renderReqSubtab(){
 /* ---- 1. Reorder Suggestions ---- */
 async function renderReorderSuggestions(){
   const wrap = document.getElementById('reqSubtabContent');
-  const [products, bills, suppliers] = await Promise.all([scopedGetAll('products'), scopedLiveBills(), scopedGetAll('suppliers')]);
+  const [products, bills, suppliers] = await Promise.all([scopedGetAll('products'), scopedLiveBillsRO(), scopedGetAll('suppliers')]);
   const since = new Date(); since.setDate(since.getDate()-30);
   const soldByVariant = {};
   bills.filter(b=>new Date(b.date)>=since).forEach(b=>(b.items||[]).forEach(it=>{
@@ -17993,8 +18688,8 @@ async function deleteSupplierConfirm(supplierId){
 /* ---- Full list of customers with credit (Dashboard + Sales) ---- */
 let CREDLIST_SEARCH = '', CREDLIST_SORT = 'due';
 async function creditListRows(){
-  const customers = await scopedGetAll('customers');
-  const bills = await scopedLiveBills();
+  const customers = await scopedGetAllRO('customers');
+  const bills = await scopedLiveBillsRO();
   const lastBill = {};
   bills.forEach(b=>{ if(b.customerId!=null){ const ts = new Date(b.date).getTime(); if(!(lastBill[b.customerId]>ts)) lastBill[b.customerId] = ts; } });
   const rows = [];
@@ -19320,8 +20015,8 @@ function periodLabelFromRange(from, to){
 /* ---- GSTR-1: Outward Supplies ---- */
 async function renderGSTR1(){
   const wrap = document.getElementById('accSubtabContent');
-  const [bills, customers] = await Promise.all([scopedLiveBills(), scopedGetAll('customers')]);
-  const custName = (id)=> id ? ((customers.find(c=>c.id===id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
+  const [bills, customers] = await Promise.all([scopedLiveBillsRO(), scopedGetAllRO('customers')]);
+  const custName = (id)=> id ? ((_byId(customers).get(id)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
 
   wrap.innerHTML = `
     <div class="card">
@@ -19382,9 +20077,10 @@ async function renderGSTR1(){
       <tbody>${rateList.map(r=>`<tr><td>${r.rate}%</td><td class="num">${fmtMoney(r.taxable)}</td><td class="num">${fmtMoney(r.cgst)}</td><td class="num">${fmtMoney(r.sgst)}</td><td class="num">${fmtMoney(r.tax)}</td></tr>`).join('')}</tbody></table>
     ` : `<div class="empty-state">${t('staff_noSalesEmpty')}</div>`;
 
-    document.getElementById('g1RowsBody').innerHTML = invoiceRows.length ? invoiceRows.map(r=>`
+    const _g1Cap = 500;
+    document.getElementById('g1RowsBody').innerHTML = invoiceRows.length ? invoiceRows.slice(0,_g1Cap).map(r=>`
       <tr><td>${escapeHTML(r.invoiceNo)}</td><td>${fmtDate(r.date)}</td><td>${escapeHTML(r.customer)}</td><td class="num">${fmtMoney(r.taxable)}</td><td class="num">${fmtMoney(r.cgst)}</td><td class="num">${fmtMoney(r.sgst)}</td><td class="num">${fmtMoney(r.tax)}</td><td class="num">${fmtMoney(r.grandTotal)}</td></tr>
-    `).join('') : `<tr><td colspan="8" class="muted" style="text-align:center;padding:16px;">${t('acct_noInvoicesInPeriodRow')}</td></tr>`;
+    `).join('') + (invoiceRows.length>_g1Cap ? `<tr><td colspan="8" class="muted" style="text-align:center;padding:10px;">${t('cap_showingFirst').replace('{0}',_g1Cap).replace('{1}',invoiceRows.length)}</td></tr>` : '') : `<tr><td colspan="8" class="muted" style="text-align:center;padding:16px;">${t('acct_noInvoicesInPeriodRow')}</td></tr>`;
   };
   wirePeriodFilter('g1', compute);
   compute();
@@ -19405,7 +20101,7 @@ async function renderGSTR1(){
 /* ---- Tax Rate-wise Summary (Sales + Purchases side by side) ---- */
 async function renderTaxRateSummary(){
   const wrap = document.getElementById('accSubtabContent');
-  const [bills, invoices] = await Promise.all([scopedLiveBills(), scopedGetAll('purchaseInvoices')]);
+  const [bills, invoices] = await Promise.all([scopedLiveBillsRO(), scopedGetAll('purchaseInvoices')]);
 
   wrap.innerHTML = `
     <div class="card">
@@ -19488,7 +20184,7 @@ async function renderTaxRateSummary(){
 /* ---- GSTR-3B Summary ---- */
 async function renderGSTR3B(){
   const wrap = document.getElementById('accSubtabContent');
-  const [bills, invoices] = await Promise.all([scopedLiveBills(), scopedGetAll('purchaseInvoices')]);
+  const [bills, invoices] = await Promise.all([scopedLiveBillsRO(), scopedGetAll('purchaseInvoices')]);
 
   wrap.innerHTML = `
     <div class="card" style="max-width:720px;">
@@ -19785,7 +20481,7 @@ async function renderProfitLoss(){
   const compute = async ()=>{
     const {from, to} = getPeriodValues('pl');
     const [bills, returns, products, expenses, stockAdjs] = await Promise.all([
-      scopedLiveBills(), scopedGetAll('returns'), scopedGetAll('products'), scopedGetAll('expenses'), scopedGetAll('stockAdjustments')
+      scopedLiveBillsRO(), scopedGetAllRO('returns'), scopedGetAll('products'), scopedGetAllRO('expenses'), scopedGetAll('stockAdjustments')
     ]);
     const productMap = {}; products.forEach(p=> productMap[p.id]=p);
 
@@ -20198,10 +20894,10 @@ async function printDayClose(closeId){
 async function dayReportData(dateISO){
   const r2 = n=>Math.round((Number(n)||0)*100)/100;
   const inDay = d=>inRange(d, dateISO, dateISO);
-  const all = scopeBillsToActiveFirm(await scopedGetAll('bills')).filter(b=>inDay(b.date));
+  const all = scopeBillsToActiveFirm(await scopedGetAllRO('bills')).filter(b=>inDay(b.date));
   const live = liveBills(all), cancelled = all.filter(b=>b.cancelled);
-  const returns = (await scopedGetAll('returns')).filter(r=>inDay(r.date));
-  const customers = await scopedGetAll('customers'), suppliers = await scopedGetAll('suppliers');
+  const returns = (await scopedGetAllRO('returns')).filter(r=>inDay(r.date));
+  const customers = await scopedGetAllRO('customers'), suppliers = await scopedGetAllRO('suppliers');
   const cash = await computeDayCash(dateISO);
   const mv = cash.movements || [];
   const sum = (arr, f)=>r2(arr.reduce((s,x)=>s+(Number(f(x))||0),0));
@@ -20404,8 +21100,8 @@ function shiftDateISO(dateStr, days){
 // were stored leave it blank, and Day Close reports those separately rather than guessing.
 async function collectMoneyMovements(from, to){
   const [allBills, suppliers, customers, expenses, returns] = await Promise.all([
-    scopedGetAll('bills'), scopedGetAll('suppliers'), scopedGetAll('customers'),
-    scopedGetAll('expenses'), scopedGetAll('returns')
+    scopedGetAllRO('bills'), scopedGetAllRO('suppliers'), scopedGetAllRO('customers'),
+    scopedGetAllRO('expenses'), scopedGetAllRO('returns')
   ]);
   const bills = liveBills(allBills);
   const cancelledBillIds = new Set(allBills.filter(b=>b.cancelled).map(b=>b.id));
@@ -20631,7 +21327,7 @@ function downloadGSTR1Json(filteredBills, periodToDate){
   URL.revokeObjectURL(url);
 }
 function buildTallyXML(filteredBills, customers){
-  const custName = (id)=> id ? ((customers.find(c=>c.id===id)||{}).name || t('acct_cashSalesFallback')) : t('acct_cashSalesFallback');
+  const custName = (id)=> id ? ((_byId(customers).get(id)||{}).name || t('acct_cashSalesFallback')) : t('acct_cashSalesFallback');
   const sorted = filteredBills.slice().sort((a,b)=>new Date(a.date)-new Date(b.date));
 
   const voucherXml = sorted.map(b=>{
@@ -20741,7 +21437,7 @@ async function renderAccountantExports(){
       const taxable = Math.round(breakdown.reduce((s,r)=>s+r.taxable,0)*100)/100;
       const cgst = Math.round(breakdown.reduce((s,r)=>s+r.cgst,0)*100)/100;
       const sgst = Math.round(breakdown.reduce((s,r)=>s+r.sgst,0)*100)/100;
-      const custN = b.customerId ? ((customers.find(c=>c.id===b.customerId)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
+      const custN = b.customerId ? ((_byId(customers).get(b.customerId)||{}).name || t('acct_customerFallback')) : t('bill_walkIn');
       lines.push(toCSVRow([b.invoiceNo, fmtDate(b.date), custN, taxable, cgst, sgst, Math.round((cgst+sgst)*100)/100, b.grandTotal]));
     });
     const blob = new Blob([lines.join('\r\n')], {type:'text/csv'});
